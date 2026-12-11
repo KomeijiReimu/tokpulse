@@ -16,6 +16,7 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { createEffect, createMemo, createRoot, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { Plugin } from "@opencode/plugin/tui";
 import { createV2TuiBridge } from "./tui-v2.js";
+import { createQuotaClient } from "./quota-client.js";
 import { tuiReadModel, disconnectTuiReadModel, parentProofPort, RevisionMap, TuiActivitySelection, activitySemanticIdentity } from "./tui-read-model.js";
 import { mergeTotalsSources } from "./source-ledgers.js";
 import { sessionSourcePort, sessionSourceDirectory, sessionSourcePaths } from "./tui-source.js";
@@ -35,6 +36,7 @@ const HISTORY_ROUTE = "oc-tps-history";
 const HISTORY_MODE = "oc-tps.history";
 const COMMAND_NAME = "oc-tps.history";
 export const DETAILS_COMMAND_NAME = "oc-tps.details";
+const QUOTA_COMMAND_NAME = "oc-tps.quota";
 function ownValue(dictionary, key) {
   return dictionary && Object.prototype.hasOwnProperty.call(dictionary, key) ? dictionary[key] : undefined;
 }
@@ -3624,6 +3626,268 @@ export function createDetailsController(api, store) {
     }
   };
 }
+function compactQuota(provider, width) {
+  const account = provider.accounts.find(item => item.active) ?? provider.accounts.find(item => item.rows.length) ?? provider.accounts[0];
+  const rows = account?.rows ?? [];
+  const summaries = rows.filter(row => row.summary || provider.id === "openai" && (row.label === "5h" || row.label === "Weekly"));
+  const fields = [`Quota: ${provider.label}`];
+  if (provider.accounts.length > 1 && account) fields.push(account.label);
+  for (const row of summaries.length ? summaries : rows.slice(0, 1)) fields.push(`${row.label}: ${row.value}`);
+  if (provider.stale || account?.stale) fields.push("Last known");
+  if (provider.error || account?.error) fields.push("Check failed");else if (provider.accounts.some(item => item !== account && item.stale)) fields.push("Other account stale");else if (provider.accounts.some(item => item.error)) fields.push("Account unavailable");else if (provider.loading) fields.push("Checking");else if (!rows.length) fields.push("Not reported");
+  return wrapMetricFields(fields, width);
+}
+const quotaTime = new Intl.DateTimeFormat("en-US", {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+  timeZoneName: "shortOffset"
+}).format;
+
+/** Both expanded views read the same account/window data; values already carry the provider's units. */
+function QuotaProviderRows(props) {
+  const theme = props.theme.current;
+  const p = props.provider;
+  return (() => {
+    var _el$53 = _$createElement("box"),
+      _el$54 = _$createElement("text"),
+      _el$55 = _$createElement("b");
+    _$insertNode(_el$53, _el$54);
+    _$setProp(_el$53, "flexDirection", "column");
+    _$setProp(_el$53, "width", "100%");
+    _$setProp(_el$53, "flexShrink", 0);
+    _$insertNode(_el$54, _el$55);
+    _$setProp(_el$54, "wrapMode", "word");
+    _$setProp(_el$54, "flexShrink", 0);
+    _$insert(_el$55, () => p.label);
+    _$insert(_el$53, (() => {
+      var _c$8 = _$memo(() => !!(p.stale || p.loading || p.checkedAt !== undefined));
+      return () => _c$8() && (() => {
+        var _el$56 = _$createElement("text");
+        _$setProp(_el$56, "wrapMode", "word");
+        _$setProp(_el$56, "flexShrink", 0);
+        _$insert(_el$56, () => [p.stale && "Last known", p.loading && "Checking", p.checkedAt !== undefined && `Checked ${quotaTime(p.checkedAt)}`].filter(Boolean).join(" · "));
+        _$effect(_$p => _$setProp(_el$56, "fg", theme.textMuted, _$p));
+        return _el$56;
+      })();
+    })(), null);
+    _$insert(_el$53, (() => {
+      var _c$9 = _$memo(() => !!p.error);
+      return () => _c$9() && (() => {
+        var _el$57 = _$createElement("text");
+        _$setProp(_el$57, "wrapMode", "word");
+        _$setProp(_el$57, "flexShrink", 0);
+        _$insert(_el$57, () => `Check failed: ${p.error}`);
+        _$effect(_$p => _$setProp(_el$57, "fg", theme.info, _$p));
+        return _el$57;
+      })();
+    })(), null);
+    _$insert(_el$53, (() => {
+      var _c$0 = _$memo(() => !!(!p.accounts.length && !p.error && !p.loading));
+      return () => _c$0() && (() => {
+        var _el$58 = _$createElement("text");
+        _$insertNode(_el$58, _$createTextNode(`No quota reported`));
+        _$setProp(_el$58, "wrapMode", "word");
+        _$setProp(_el$58, "flexShrink", 0);
+        _$effect(_$p => _$setProp(_el$58, "fg", theme.textMuted, _$p));
+        return _el$58;
+      })();
+    })(), null);
+    _$insert(_el$53, () => p.accounts.map(account => (() => {
+      var _el$60 = _$createElement("box"),
+        _el$61 = _$createElement("text"),
+        _el$62 = _$createElement("b");
+      _$insertNode(_el$60, _el$61);
+      _$setProp(_el$60, "flexDirection", "column");
+      _$setProp(_el$60, "flexShrink", 0);
+      _$setProp(_el$60, "width", "100%");
+      _$setProp(_el$60, "paddingLeft", 1);
+      _$insertNode(_el$61, _el$62);
+      _$setProp(_el$61, "wrapMode", "word");
+      _$setProp(_el$61, "flexShrink", 0);
+      _$insert(_el$62, (() => {
+        var _c$1 = _$memo(() => !!account.active);
+        return () => _c$1() ? `${account.label} (active)` : account.label;
+      })());
+      _$insert(_el$60, (() => {
+        var _c$10 = _$memo(() => !!(account.stale || account.checkedAt !== undefined && account.checkedAt !== p.checkedAt));
+        return () => _c$10() && (() => {
+          var _el$63 = _$createElement("text");
+          _$setProp(_el$63, "wrapMode", "word");
+          _$setProp(_el$63, "flexShrink", 0);
+          _$insert(_el$63, () => [account.stale && "Last known", account.checkedAt !== undefined && `Checked ${quotaTime(account.checkedAt)}`].filter(Boolean).join(" · "));
+          _$effect(_$p => _$setProp(_el$63, "fg", theme.textMuted, _$p));
+          return _el$63;
+        })();
+      })(), null);
+      _$insert(_el$60, (() => {
+        var _c$11 = _$memo(() => !!account.error);
+        return () => _c$11() && (() => {
+          var _el$64 = _$createElement("text");
+          _$setProp(_el$64, "wrapMode", "word");
+          _$setProp(_el$64, "flexShrink", 0);
+          _$insert(_el$64, () => `Check failed: ${account.error}`);
+          _$effect(_$p => _$setProp(_el$64, "fg", theme.info, _$p));
+          return _el$64;
+        })();
+      })(), null);
+      _$insert(_el$60, (() => {
+        var _c$12 = _$memo(() => !!(!account.rows.length && !account.error && !p.loading && !p.error));
+        return () => _c$12() && (() => {
+          var _el$65 = _$createElement("text");
+          _$insertNode(_el$65, _$createTextNode(`No quota reported`));
+          _$setProp(_el$65, "wrapMode", "word");
+          _$setProp(_el$65, "flexShrink", 0);
+          _$effect(_$p => _$setProp(_el$65, "fg", theme.textMuted, _$p));
+          return _el$65;
+        })();
+      })(), null);
+      _$insert(_el$60, () => account.rows.map(row => [(() => {
+        var _el$67 = _$createElement("text"),
+          _el$68 = _$createTextNode(`: `),
+          _el$69 = _$createElement("b");
+        _$insertNode(_el$67, _el$68);
+        _$insertNode(_el$67, _el$69);
+        _$setProp(_el$67, "wrapMode", "word");
+        _$setProp(_el$67, "flexShrink", 0);
+        _$insert(_el$67, () => row.label, _el$68);
+        _$insert(_el$69, () => row.value);
+        _$effect(_$p => _$setProp(_el$67, "fg", theme.text, _$p));
+        return _el$67;
+      })(), _$memo(() => _$memo(() => row.resetAt !== undefined)() && (() => {
+        var _el$70 = _$createElement("text");
+        _$setProp(_el$70, "wrapMode", "word");
+        _$setProp(_el$70, "flexShrink", 0);
+        _$insert(_el$70, () => `Resets ${quotaTime(row.resetAt)}`);
+        _$effect(_$p => _$setProp(_el$70, "fg", theme.textMuted, _$p));
+        return _el$70;
+      })())]), null);
+      _$effect(_$p => _$setProp(_el$61, "fg", theme.secondary, _$p));
+      return _el$60;
+    })()), null);
+    _$effect(_$p => _$setProp(_el$54, "fg", theme.primary, _$p));
+    return _el$53;
+  })();
+}
+export function TokenPulseQuota(props) {
+  const {
+    api,
+    client
+  } = props;
+  onMount(() => {
+    onCleanup(client.watch());
+  });
+  const [height, setHeight] = createSignal(api.renderer.height);
+  const resize = (_width, next) => setHeight(next);
+  if (typeof api.renderer.on === "function") {
+    api.renderer.on("resize", resize);
+    onCleanup(() => api.renderer.off("resize", resize));
+  }
+  const providers = () => client.snapshot().providers;
+  const theme = api.theme.current;
+  return (() => {
+    var _el$71 = _$createElement("box"),
+      _el$72 = _$createElement("text"),
+      _el$73 = _$createElement("b"),
+      _el$75 = _$createElement("scrollbox"),
+      _el$76 = _$createElement("box"),
+      _el$77 = _$createElement("text"),
+      _el$79 = _$createElement("text");
+    _$insertNode(_el$71, _el$72);
+    _$insertNode(_el$71, _el$75);
+    _$insertNode(_el$71, _el$76);
+    _$setProp(_el$71, "flexDirection", "column");
+    _$setProp(_el$71, "width", "100%");
+    _$setProp(_el$71, "paddingX", 1);
+    _$setProp(_el$71, "overflow", "hidden");
+    _$insertNode(_el$72, _el$73);
+    _$setProp(_el$72, "flexShrink", 0);
+    _$setProp(_el$72, "wrapMode", "word");
+    _$insertNode(_el$73, _$createTextNode(`Token Pulse Quota`));
+    _$use(scroll => {
+      onMount(() => scroll.focus());
+    }, _el$75);
+    _$setProp(_el$75, "flexGrow", 1);
+    _$setProp(_el$75, "flexShrink", 1);
+    _$setProp(_el$75, "minHeight", 0);
+    _$setProp(_el$75, "focusable", true);
+    _$setProp(_el$75, "scrollY", true);
+    _$setProp(_el$75, "scrollX", false);
+    _$setProp(_el$75, "viewportOptions", {
+      minHeight: 0,
+      overflow: "hidden"
+    });
+    _$setProp(_el$75, "contentOptions", {
+      flexDirection: "column",
+      flexShrink: 0,
+      gap: 1
+    });
+    _$setProp(_el$75, "onKeyDown", key => {
+      if (key.name !== "r" || key.ctrl || key.meta || key.shift || key.super || key.hyper) return;
+      key.preventDefault();
+      key.stopPropagation();
+      client.refresh();
+    });
+    _$insert(_el$75, (() => {
+      var _c$13 = _$memo(() => !!client.error());
+      return () => _c$13() && (() => {
+        var _el$81 = _$createElement("text");
+        _$setProp(_el$81, "wrapMode", "word");
+        _$setProp(_el$81, "flexShrink", 0);
+        _$insert(_el$81, () => `Quota check failed: ${client.error()}`);
+        _$effect(_$p => _$setProp(_el$81, "fg", theme.info, _$p));
+        return _el$81;
+      })();
+    })(), null);
+    _$insert(_el$75, (() => {
+      var _c$14 = _$memo(() => !!(!providers().length && !client.error()));
+      return () => _c$14() && (() => {
+        var _el$82 = _$createElement("text");
+        _$insertNode(_el$82, _$createTextNode(`No quota sources to show.`));
+        _$setProp(_el$82, "wrapMode", "word");
+        _$setProp(_el$82, "flexShrink", 0);
+        _$effect(_$p => _$setProp(_el$82, "fg", theme.textMuted, _$p));
+        return _el$82;
+      })();
+    })(), null);
+    _$insert(_el$75, () => providers().map(provider => _$createComponent(QuotaProviderRows, {
+      get theme() {
+        return api.theme;
+      },
+      provider: provider
+    })), null);
+    _$insertNode(_el$76, _el$77);
+    _$insertNode(_el$76, _el$79);
+    _$setProp(_el$76, "flexDirection", "row");
+    _$setProp(_el$76, "flexWrap", "wrap");
+    _$setProp(_el$76, "flexShrink", 0);
+    _$insertNode(_el$77, _$createTextNode(`[r] Refresh`));
+    _$setProp(_el$77, "onMouseDown", event => {
+      if (event.button === 0) client.refresh();
+    });
+    _$insertNode(_el$79, _$createTextNode(` esc close`));
+    _$effect(_p$ => {
+      var _v$28 = Math.max(1, height() - Math.ceil(height() / 4) - 2),
+        _v$29 = theme.primary,
+        _v$30 = theme.accent,
+        _v$31 = theme.textMuted;
+      _v$28 !== _p$.e && (_p$.e = _$setProp(_el$71, "height", _v$28, _p$.e));
+      _v$29 !== _p$.t && (_p$.t = _$setProp(_el$72, "fg", _v$29, _p$.t));
+      _v$30 !== _p$.a && (_p$.a = _$setProp(_el$77, "fg", _v$30, _p$.a));
+      _v$31 !== _p$.o && (_p$.o = _$setProp(_el$79, "fg", _v$31, _p$.o));
+      return _p$;
+    }, {
+      e: undefined,
+      t: undefined,
+      a: undefined,
+      o: undefined
+    });
+    return _el$71;
+  })();
+}
 export function registerTokenPulseCommands(api, store, options, openHistory) {
   const details = createDetailsController(api, store);
   // Palette and slash lookup happens in modal/autocomplete modes. Keep
@@ -3647,7 +3911,24 @@ export function registerTokenPulseCommands(api, store, options, openHistory) {
       run: () => {
         details.open();
       }
-    }]
+    }, ...(store.quota ? [{
+      name: QUOTA_COMMAND_NAME,
+      title: "Token Pulse Quota",
+      desc: "View account limits and reset times",
+      category: "Plugin",
+      namespace: "palette",
+      slashName: "tps-quota",
+      run: () => {
+        if (store.disposed || api.ui.dialog.open) return;
+        api.ui.dialog.replace(() => _$createComponent(TokenPulseQuota, {
+          api: api,
+          get client() {
+            return store.quota;
+          }
+        }));
+        api.ui.dialog.setSize("large");
+      }
+    }] : [])]
   });
   api.lifecycle.onDispose(commands);
   const bindings = api.keymap.registerLayer({
@@ -4119,35 +4400,35 @@ function warnWithToast(api, message, error) {
 }
 function Header(props) {
   return (() => {
-    var _el$53 = _$createElement("box"),
-      _el$54 = _$createElement("text"),
-      _el$56 = _$createElement("text"),
-      _el$57 = _$createTextNode(`session `);
-    _$insertNode(_el$53, _el$54);
-    _$insertNode(_el$53, _el$56);
-    _$setProp(_el$53, "height", 2);
-    _$setProp(_el$53, "flexShrink", 0);
-    _$setProp(_el$53, "paddingX", 1);
-    _$setProp(_el$53, "flexDirection", "column");
-    _$insertNode(_el$54, _$createTextNode(`Token history`));
-    _$insertNode(_el$56, _el$57);
-    _$setProp(_el$56, "truncate", true);
-    _$setProp(_el$56, "wrapMode", "none");
-    _$insert(_el$56, () => shortTail(props.sessionID, 18), null);
+    var _el$84 = _$createElement("box"),
+      _el$85 = _$createElement("text"),
+      _el$87 = _$createElement("text"),
+      _el$88 = _$createTextNode(`session `);
+    _$insertNode(_el$84, _el$85);
+    _$insertNode(_el$84, _el$87);
+    _$setProp(_el$84, "height", 2);
+    _$setProp(_el$84, "flexShrink", 0);
+    _$setProp(_el$84, "paddingX", 1);
+    _$setProp(_el$84, "flexDirection", "column");
+    _$insertNode(_el$85, _$createTextNode(`Token history`));
+    _$insertNode(_el$87, _el$88);
+    _$setProp(_el$87, "truncate", true);
+    _$setProp(_el$87, "wrapMode", "none");
+    _$insert(_el$87, () => shortTail(props.sessionID, 18), null);
     _$effect(_p$ => {
-      var _v$28 = props.theme.current.backgroundPanel,
-        _v$29 = props.theme.current.primary,
-        _v$30 = props.theme.current.textMuted;
-      _v$28 !== _p$.e && (_p$.e = _$setProp(_el$53, "backgroundColor", _v$28, _p$.e));
-      _v$29 !== _p$.t && (_p$.t = _$setProp(_el$54, "fg", _v$29, _p$.t));
-      _v$30 !== _p$.a && (_p$.a = _$setProp(_el$56, "fg", _v$30, _p$.a));
+      var _v$32 = props.theme.current.backgroundPanel,
+        _v$33 = props.theme.current.primary,
+        _v$34 = props.theme.current.textMuted;
+      _v$32 !== _p$.e && (_p$.e = _$setProp(_el$84, "backgroundColor", _v$32, _p$.e));
+      _v$33 !== _p$.t && (_p$.t = _$setProp(_el$85, "fg", _v$33, _p$.t));
+      _v$34 !== _p$.a && (_p$.a = _$setProp(_el$87, "fg", _v$34, _p$.a));
       return _p$;
     }, {
       e: undefined,
       t: undefined,
       a: undefined
     });
-    return _el$53;
+    return _el$84;
   })();
 }
 function SummaryBlock(props) {
@@ -4162,33 +4443,33 @@ function SummaryBlock(props) {
     return [...prefix, ...(usageIsKnown(props.store, rollup.direct, props.sessionID) ? summaryLines("Session only", rollup.direct.tokens, rollup.direct.cost, rollup.direct.responseCount) : ["Session only: totals unavailable"]), ...summaryLines("Including subagents", rollup.including.tokens, rollup.including.cost, rollup.including.responseCount)];
   });
   return (() => {
-    var _el$58 = _$createElement("box"),
-      _el$59 = _$createElement("text");
-    _$insertNode(_el$58, _el$59);
-    _$setProp(_el$58, "paddingX", 1);
-    _$setProp(_el$58, "flexShrink", 0);
-    _$setProp(_el$58, "flexDirection", "column");
-    _$insertNode(_el$59, _$createTextNode(`totals`));
-    _$setProp(_el$59, "flexShrink", 0);
-    _$insert(_el$58, () => lines().map(line => (() => {
-      var _el$61 = _$createElement("text");
-      _$setProp(_el$61, "flexShrink", 0);
-      _$setProp(_el$61, "wrapMode", "word");
-      _$insert(_el$61, line);
-      _$effect(_$p => _$setProp(_el$61, "fg", props.theme.current.text, _$p));
-      return _el$61;
+    var _el$89 = _$createElement("box"),
+      _el$90 = _$createElement("text");
+    _$insertNode(_el$89, _el$90);
+    _$setProp(_el$89, "paddingX", 1);
+    _$setProp(_el$89, "flexShrink", 0);
+    _$setProp(_el$89, "flexDirection", "column");
+    _$insertNode(_el$90, _$createTextNode(`totals`));
+    _$setProp(_el$90, "flexShrink", 0);
+    _$insert(_el$89, () => lines().map(line => (() => {
+      var _el$92 = _$createElement("text");
+      _$setProp(_el$92, "flexShrink", 0);
+      _$setProp(_el$92, "wrapMode", "word");
+      _$insert(_el$92, line);
+      _$effect(_$p => _$setProp(_el$92, "fg", props.theme.current.text, _$p));
+      return _el$92;
     })()), null);
     _$effect(_p$ => {
-      var _v$31 = props.theme.current.background,
-        _v$32 = props.theme.current.secondary;
-      _v$31 !== _p$.e && (_p$.e = _$setProp(_el$58, "backgroundColor", _v$31, _p$.e));
-      _v$32 !== _p$.t && (_p$.t = _$setProp(_el$59, "fg", _v$32, _p$.t));
+      var _v$35 = props.theme.current.background,
+        _v$36 = props.theme.current.secondary;
+      _v$35 !== _p$.e && (_p$.e = _$setProp(_el$89, "backgroundColor", _v$35, _p$.e));
+      _v$36 !== _p$.t && (_p$.t = _$setProp(_el$90, "fg", _v$36, _p$.t));
       return _p$;
     }, {
       e: undefined,
       t: undefined
     });
-    return _el$58;
+    return _el$89;
   })();
 }
 function HistoryView(props) {
@@ -4201,23 +4482,23 @@ function HistoryView(props) {
     return sourcePartAvailable(props.store, "history") ? "No completed responses yet" : sourceStatusLabel(props.store) ?? "History unavailable";
   });
   return (() => {
-    var _el$62 = _$createElement("box"),
-      _el$63 = _$createElement("box"),
-      _el$64 = _$createElement("text"),
-      _el$66 = _$createElement("scrollbox");
-    _$insertNode(_el$62, _el$63);
-    _$insertNode(_el$62, _el$66);
-    _$setProp(_el$62, "flexDirection", "column");
-    _$setProp(_el$62, "flexGrow", 1);
-    _$insert(_el$62, _$createComponent(Header, {
+    var _el$93 = _$createElement("box"),
+      _el$94 = _$createElement("box"),
+      _el$95 = _$createElement("text"),
+      _el$97 = _$createElement("scrollbox");
+    _$insertNode(_el$93, _el$94);
+    _$insertNode(_el$93, _el$97);
+    _$setProp(_el$93, "flexDirection", "column");
+    _$setProp(_el$93, "flexGrow", 1);
+    _$insert(_el$93, _$createComponent(Header, {
       get theme() {
         return props.api.theme;
       },
       get sessionID() {
         return props.sessionID;
       }
-    }), _el$63);
-    _$insert(_el$62, _$createComponent(SummaryBlock, {
+    }), _el$94);
+    _$insert(_el$93, _$createComponent(SummaryBlock, {
       get theme() {
         return props.api.theme;
       },
@@ -4227,46 +4508,46 @@ function HistoryView(props) {
       get sessionID() {
         return props.sessionID;
       }
-    }), _el$63);
-    _$insertNode(_el$63, _el$64);
-    _$setProp(_el$63, "height", 1);
-    _$setProp(_el$63, "flexShrink", 0);
-    _$setProp(_el$63, "paddingX", 1);
-    _$insertNode(_el$64, _$createTextNode(`TIME SESSION MODEL OUT/REAS COST`));
-    _$setProp(_el$64, "truncate", true);
-    _$setProp(_el$64, "wrapMode", "none");
-    _$setProp(_el$66, "flexGrow", 1);
-    _$setProp(_el$66, "minHeight", 0);
-    _$setProp(_el$66, "flexDirection", "column");
-    _$setProp(_el$66, "paddingX", 1);
-    _$setProp(_el$66, "stickyScroll", true);
-    _$setProp(_el$66, "stickyStart", "top");
-    _$insert(_el$66, (() => {
-      var _c$8 = _$memo(() => rows().length === 0);
-      return () => _c$8() ? (() => {
-        var _el$67 = _$createElement("text");
-        _$setProp(_el$67, "wrapMode", "word");
-        _$insert(_el$67, emptyLabel);
-        _$effect(_$p => _$setProp(_el$67, "fg", props.api.theme.current.textMuted, _$p));
-        return _el$67;
+    }), _el$94);
+    _$insertNode(_el$94, _el$95);
+    _$setProp(_el$94, "height", 1);
+    _$setProp(_el$94, "flexShrink", 0);
+    _$setProp(_el$94, "paddingX", 1);
+    _$insertNode(_el$95, _$createTextNode(`TIME SESSION MODEL OUT/REAS COST`));
+    _$setProp(_el$95, "truncate", true);
+    _$setProp(_el$95, "wrapMode", "none");
+    _$setProp(_el$97, "flexGrow", 1);
+    _$setProp(_el$97, "minHeight", 0);
+    _$setProp(_el$97, "flexDirection", "column");
+    _$setProp(_el$97, "paddingX", 1);
+    _$setProp(_el$97, "stickyScroll", true);
+    _$setProp(_el$97, "stickyStart", "top");
+    _$insert(_el$97, (() => {
+      var _c$15 = _$memo(() => rows().length === 0);
+      return () => _c$15() ? (() => {
+        var _el$98 = _$createElement("text");
+        _$setProp(_el$98, "wrapMode", "word");
+        _$insert(_el$98, emptyLabel);
+        _$effect(_$p => _$setProp(_el$98, "fg", props.api.theme.current.textMuted, _$p));
+        return _el$98;
       })() : rows().map(record => (() => {
-        var _el$68 = _$createElement("text");
-        _$setProp(_el$68, "truncate", true);
-        _$setProp(_el$68, "wrapMode", "none");
-        _$insert(_el$68, () => formatHistoryRow(record));
-        _$effect(_$p => _$setProp(_el$68, "fg", props.api.theme.current.text, _$p));
-        return _el$68;
+        var _el$99 = _$createElement("text");
+        _$setProp(_el$99, "truncate", true);
+        _$setProp(_el$99, "wrapMode", "none");
+        _$insert(_el$99, () => formatHistoryRow(record));
+        _$effect(_$p => _$setProp(_el$99, "fg", props.api.theme.current.text, _$p));
+        return _el$99;
       })());
     })());
     _$effect(_p$ => {
-      var _v$33 = props.api.theme.current.background,
-        _v$34 = props.api.theme.current.backgroundElement,
-        _v$35 = props.api.theme.current.textMuted,
-        _v$36 = props.api.theme.current.background;
-      _v$33 !== _p$.e && (_p$.e = _$setProp(_el$62, "backgroundColor", _v$33, _p$.e));
-      _v$34 !== _p$.t && (_p$.t = _$setProp(_el$63, "backgroundColor", _v$34, _p$.t));
-      _v$35 !== _p$.a && (_p$.a = _$setProp(_el$64, "fg", _v$35, _p$.a));
-      _v$36 !== _p$.o && (_p$.o = _$setProp(_el$66, "backgroundColor", _v$36, _p$.o));
+      var _v$37 = props.api.theme.current.background,
+        _v$38 = props.api.theme.current.backgroundElement,
+        _v$39 = props.api.theme.current.textMuted,
+        _v$40 = props.api.theme.current.background;
+      _v$37 !== _p$.e && (_p$.e = _$setProp(_el$93, "backgroundColor", _v$37, _p$.e));
+      _v$38 !== _p$.t && (_p$.t = _$setProp(_el$94, "backgroundColor", _v$38, _p$.t));
+      _v$39 !== _p$.a && (_p$.a = _$setProp(_el$95, "fg", _v$39, _p$.a));
+      _v$40 !== _p$.o && (_p$.o = _$setProp(_el$97, "backgroundColor", _v$40, _p$.o));
       return _p$;
     }, {
       e: undefined,
@@ -4274,7 +4555,7 @@ function HistoryView(props) {
       a: undefined,
       o: undefined
     });
-    return _el$62;
+    return _el$93;
   })();
 }
 export function rememberVisibleSession(store, sessionID) {
@@ -4302,6 +4583,11 @@ function BottomContent(props) {
     props.store.revision();
     return scopeEligible(props.store, sessionID());
   });
+  const quota = props.store.quota;
+  if (quota) createEffect(() => {
+    if (visible()) onCleanup(untrack(() => quota.watch()));
+  });
+  const providers = () => quota?.snapshot().providers ?? [];
   const view = createMemo(() => {
     props.store.revision();
     return {
@@ -4360,82 +4646,104 @@ function BottomContent(props) {
     togglePulse(props.store);
   };
   return (() => {
-    var _el$69 = _$createElement("box");
-    _$setProp(_el$69, "flexDirection", "column");
-    _$setProp(_el$69, "width", "100%");
-    _$setProp(_el$69, "paddingTop", 1);
-    _$setProp(_el$69, "paddingX", 1);
-    _$setProp(_el$69, "overflow", "hidden");
-    _$setProp(_el$69, "flexShrink", 0);
-    _$insert(_el$69, (() => {
-      var _c$9 = _$memo(() => !!visible());
-      return () => _c$9() && [(() => {
-        var _el$70 = _$createElement("box"),
-          _el$71 = _$createElement("text");
-        _$insertNode(_el$70, _el$71);
-        _$setProp(_el$70, "focusable", true);
-        _$setProp(_el$70, "width", "100%");
-        _$setProp(_el$70, "height", 1);
-        _$setProp(_el$70, "paddingX", 1);
-        _$setProp(_el$70, "onMouseDown", onPulseMouseDown);
-        _$setProp(_el$71, "truncate", true);
-        _$setProp(_el$71, "wrapMode", "none");
-        _$insert(_el$71, () => expanded() ? "- Token Pulse" : "+ Token Pulse");
+    var _el$100 = _$createElement("box");
+    _$setProp(_el$100, "flexDirection", "column");
+    _$setProp(_el$100, "width", "100%");
+    _$setProp(_el$100, "paddingTop", 1);
+    _$setProp(_el$100, "paddingX", 1);
+    _$setProp(_el$100, "overflow", "hidden");
+    _$setProp(_el$100, "flexShrink", 0);
+    _$insert(_el$100, (() => {
+      var _c$16 = _$memo(() => !!visible());
+      return () => _c$16() && [(() => {
+        var _el$101 = _$createElement("box"),
+          _el$102 = _$createElement("text");
+        _$insertNode(_el$101, _el$102);
+        _$setProp(_el$101, "focusable", true);
+        _$setProp(_el$101, "width", "100%");
+        _$setProp(_el$101, "height", 1);
+        _$setProp(_el$101, "paddingX", 1);
+        _$setProp(_el$101, "onMouseDown", onPulseMouseDown);
+        _$setProp(_el$102, "truncate", true);
+        _$setProp(_el$102, "wrapMode", "none");
+        _$insert(_el$102, () => expanded() ? "- Token Pulse" : "+ Token Pulse");
         _$effect(_p$ => {
-          var _v$37 = props.api.theme.current.backgroundElement,
-            _v$38 = props.api.theme.current.primary;
-          _v$37 !== _p$.e && (_p$.e = _$setProp(_el$70, "backgroundColor", _v$37, _p$.e));
-          _v$38 !== _p$.t && (_p$.t = _$setProp(_el$71, "fg", _v$38, _p$.t));
+          var _v$41 = props.api.theme.current.backgroundElement,
+            _v$42 = props.api.theme.current.primary;
+          _v$41 !== _p$.e && (_p$.e = _$setProp(_el$101, "backgroundColor", _v$41, _p$.e));
+          _v$42 !== _p$.t && (_p$.t = _$setProp(_el$102, "fg", _v$42, _p$.t));
           return _p$;
         }, {
           e: undefined,
           t: undefined
         });
-        return _el$70;
+        return _el$101;
       })(), (() => {
-        var _el$72 = _$createElement("box"),
-          _el$73 = _$createElement("text");
-        _$insertNode(_el$72, _el$73);
-        _$setProp(_el$72, "flexDirection", "column");
-        _$setProp(_el$72, "width", "100%");
-        _$setProp(_el$72, "paddingX", 1);
-        _$setProp(_el$72, "flexShrink", 0);
-        _$setProp(_el$72, "onSizeChange", function () {
+        var _el$103 = _$createElement("box"),
+          _el$104 = _$createElement("text");
+        _$insertNode(_el$103, _el$104);
+        _$setProp(_el$103, "flexDirection", "column");
+        _$setProp(_el$103, "width", "100%");
+        _$setProp(_el$103, "paddingX", 1);
+        _$setProp(_el$103, "flexShrink", 0);
+        _$setProp(_el$103, "onSizeChange", function () {
           setMetricWidth(Math.max(1, this.width - 2));
         });
-        _$setProp(_el$73, "width", "100%");
-        _$setProp(_el$73, "wrapMode", "word");
-        _$setProp(_el$73, "flexShrink", 0);
-        _$insert(_el$73, metricLabel);
-        _$effect(_$p => _$setProp(_el$73, "fg", props.api.theme.current.textMuted, _$p));
-        return _el$72;
+        _$setProp(_el$104, "width", "100%");
+        _$setProp(_el$104, "wrapMode", "word");
+        _$setProp(_el$104, "flexShrink", 0);
+        _$insert(_el$104, metricLabel);
+        _$insert(_el$103, (() => {
+          var _c$17 = _$memo(() => !!!expanded());
+          return () => _c$17() && providers().map(provider => (() => {
+            var _el$105 = _$createElement("text");
+            _$setProp(_el$105, "wrapMode", "word");
+            _$setProp(_el$105, "flexShrink", 0);
+            _$insert(_el$105, () => compactQuota(provider, metricWidth()));
+            _$effect(_$p => _$setProp(_el$105, "fg", props.api.theme.current.secondary, _$p));
+            return _el$105;
+          })());
+        })(), null);
+        _$insert(_el$103, (() => {
+          var _c$18 = _$memo(() => !!(!expanded() && providers().length > 0 && quota?.error()));
+          return () => _c$18() && (() => {
+            var _el$106 = _$createElement("text");
+            _$insertNode(_el$106, _$createTextNode(`Quota check failed`));
+            _$setProp(_el$106, "wrapMode", "word");
+            _$setProp(_el$106, "flexShrink", 0);
+            _$effect(_$p => _$setProp(_el$106, "fg", props.api.theme.current.info, _$p));
+            return _el$106;
+          })();
+        })(), null);
+        _$effect(_$p => _$setProp(_el$104, "fg", props.api.theme.current.textMuted, _$p));
+        return _el$103;
       })(), _$memo(() => _$memo(() => !!sourceLabel())() && (() => {
-        var _el$74 = _$createElement("text");
-        _$setProp(_el$74, "paddingX", 1);
-        _$setProp(_el$74, "width", "100%");
-        _$setProp(_el$74, "wrapMode", "word");
-        _$setProp(_el$74, "flexShrink", 0);
-        _$insert(_el$74, sourceLabel);
-        _$effect(_$p => _$setProp(_el$74, "fg", props.api.theme.current.textMuted, _$p));
-        return _el$74;
+        var _el$108 = _$createElement("text");
+        _$setProp(_el$108, "paddingX", 1);
+        _$setProp(_el$108, "width", "100%");
+        _$setProp(_el$108, "wrapMode", "word");
+        _$setProp(_el$108, "flexShrink", 0);
+        _$insert(_el$108, sourceLabel);
+        _$effect(_$p => _$setProp(_el$108, "fg", props.api.theme.current.textMuted, _$p));
+        return _el$108;
       })()), _$memo(() => _$memo(() => !!expanded())() && (!sessionID() ? (() => {
-        var _el$75 = _$createElement("text");
-        _$insertNode(_el$75, _$createTextNode(`No active session`));
-        _$setProp(_el$75, "paddingTop", 1);
-        _$setProp(_el$75, "truncate", true);
-        _$setProp(_el$75, "wrapMode", "none");
-        _$effect(_$p => _$setProp(_el$75, "fg", props.api.theme.current.textMuted, _$p));
-        return _el$75;
+        var _el$109 = _$createElement("text");
+        _$insertNode(_el$109, _$createTextNode(`No active session`));
+        _$setProp(_el$109, "paddingTop", 1);
+        _$setProp(_el$109, "truncate", true);
+        _$setProp(_el$109, "wrapMode", "none");
+        _$effect(_$p => _$setProp(_el$109, "fg", props.api.theme.current.textMuted, _$p));
+        return _el$109;
       })() : [(() => {
-        var _el$77 = _$createElement("text"),
-          _el$78 = _$createTextNode(`session `);
-        _$insertNode(_el$77, _el$78);
-        _$setProp(_el$77, "paddingTop", 1);
-        _$setProp(_el$77, "wrapMode", "word");
-        _$setProp(_el$77, "flexShrink", 0);
-        _$insert(_el$77, sessionID, null);
-        _$effect(_$p => _$setProp(_el$77, "fg", props.api.theme.current.secondary, _$p));
-        return _el$77;
+        var _el$111 = _$createElement("text"),
+          _el$112 = _$createTextNode(`session `);
+        _$insertNode(_el$111, _el$112);
+        _$setProp(_el$111, "paddingTop", 1);
+        _$setProp(_el$111, "wrapMode", "word");
+        _$setProp(_el$111, "flexShrink", 0);
+        _$insert(_el$111, sessionID, null);
+        _$effect(_$p => _$setProp(_el$111, "fg", props.api.theme.current.secondary, _$p));
+        return _el$111;
       })(), _$memo(() => sections().map((section, index) => _$createComponent(PulseSection, {
         get theme() {
           return props.api.theme;
@@ -4445,24 +4753,24 @@ function BottomContent(props) {
           return usageIsKnown(props.store, section, sessionID());
         }
       }))), _$memo(() => _$memo(() => !!(usageKnown() && !view().aggregate && !totalsHaveUsage(view().totals?.including)))() && (() => {
-        var _el$82 = _$createElement("text");
-        _$insertNode(_el$82, _$createTextNode(`No completed responses yet`));
-        _$setProp(_el$82, "paddingTop", 1);
-        _$setProp(_el$82, "truncate", true);
-        _$setProp(_el$82, "wrapMode", "none");
-        _$effect(_$p => _$setProp(_el$82, "fg", props.api.theme.current.textMuted, _$p));
-        return _el$82;
+        var _el$116 = _$createElement("text");
+        _$insertNode(_el$116, _$createTextNode(`No completed responses yet`));
+        _$setProp(_el$116, "paddingTop", 1);
+        _$setProp(_el$116, "truncate", true);
+        _$setProp(_el$116, "wrapMode", "none");
+        _$effect(_$p => _$setProp(_el$116, "fg", props.api.theme.current.textMuted, _$p));
+        return _el$116;
       })()), (() => {
-        var _el$79 = _$createElement("box"),
-          _el$80 = _$createElement("text");
-        _$insertNode(_el$79, _el$80);
-        _$setProp(_el$79, "flexDirection", "column");
-        _$setProp(_el$79, "width", "100%");
-        _$setProp(_el$79, "paddingTop", 1);
-        _$insertNode(_el$80, _$createTextNode(`SESSION RUN`));
-        _$setProp(_el$80, "truncate", true);
-        _$setProp(_el$80, "wrapMode", "none");
-        _$insert(_el$79, _$createComponent(PulseMetricGrid, {
+        var _el$113 = _$createElement("box"),
+          _el$114 = _$createElement("text");
+        _$insertNode(_el$113, _el$114);
+        _$setProp(_el$113, "flexDirection", "column");
+        _$setProp(_el$113, "width", "100%");
+        _$setProp(_el$113, "paddingTop", 1);
+        _$insertNode(_el$114, _$createTextNode(`SESSION RUN`));
+        _$setProp(_el$114, "truncate", true);
+        _$setProp(_el$114, "wrapMode", "none");
+        _$insert(_el$113, _$createComponent(PulseMetricGrid, {
           get theme() {
             return props.api.theme;
           },
@@ -4473,8 +4781,8 @@ function BottomContent(props) {
             }]];
           }
         }), null);
-        _$effect(_$p => _$setProp(_el$80, "fg", props.api.theme.current.accent, _$p));
-        return _el$79;
+        _$effect(_$p => _$setProp(_el$114, "fg", props.api.theme.current.accent, _$p));
+        return _el$113;
       })(), _$memo(() => _$memo(() => rows().length > 0)() && _$createComponent(ChildAgentRows, {
         get theme() {
           return props.api.theme;
@@ -4482,9 +4790,39 @@ function BottomContent(props) {
         get rows() {
           return rows();
         }
-      }))]))];
+      }))])), _$memo(() => _$memo(() => !!(expanded() && providers().length > 0))() && (() => {
+        var _el$118 = _$createElement("box"),
+          _el$119 = _$createElement("text");
+        _$insertNode(_el$118, _el$119);
+        _$setProp(_el$118, "flexDirection", "column");
+        _$setProp(_el$118, "width", "100%");
+        _$setProp(_el$118, "paddingTop", 1);
+        _$setProp(_el$118, "flexShrink", 0);
+        _$insertNode(_el$119, _$createTextNode(`QUOTA`));
+        _$setProp(_el$119, "wrapMode", "word");
+        _$setProp(_el$119, "flexShrink", 0);
+        _$insert(_el$118, (() => {
+          var _c$19 = _$memo(() => !!quota?.error());
+          return () => _c$19() && (() => {
+            var _el$121 = _$createElement("text");
+            _$setProp(_el$121, "wrapMode", "word");
+            _$setProp(_el$121, "flexShrink", 0);
+            _$insert(_el$121, () => `Quota check failed: ${quota.error()}`);
+            _$effect(_$p => _$setProp(_el$121, "fg", props.api.theme.current.info, _$p));
+            return _el$121;
+          })();
+        })(), null);
+        _$insert(_el$118, () => providers().map(provider => _$createComponent(QuotaProviderRows, {
+          get theme() {
+            return props.api.theme;
+          },
+          provider: provider
+        })), null);
+        _$effect(_$p => _$setProp(_el$119, "fg", props.api.theme.current.accent, _$p));
+        return _el$118;
+      })())];
     })());
-    return _el$69;
+    return _el$100;
   })();
 }
 export function createTuiSlotPlugin(api, store, options, selectSession) {
@@ -4751,10 +5089,11 @@ function clearRuntimeSource(store) {
   store.lastCompletedBySession.clear();
   store.focusSessionID = undefined;
 }
-export const initializeTui = async (api, rawOptions) => {
+export const initializeTui = async (api, rawOptions, quota) => {
   const options = resolveOptions(rawOptions);
   if (!options.enabled) return;
   const store = createRuntimeStore(options.maxRecords);
+  store.quota = quota;
   const [sidebarSessionID, setSidebarSessionID] = createSignal();
   const launchDirectory = api.state.path.worktree && api.state.path.worktree !== "/" ? api.state.path.worktree : api.state.path.directory;
   let historyPath;
@@ -5415,7 +5754,9 @@ const plugin = {
       if (!options.enabled) return;
       const bridge = createV2TuiBridge(context, tokenPulseBindings(options));
       try {
-        await initializeTui(bridge.api, context.options);
+        const quota = createQuotaClient(context);
+        bridge.api.lifecycle.onDispose(quota.dispose);
+        await initializeTui(bridge.api, context.options, quota);
       } catch (error) {
         await bridge.dispose();
         throw error;
@@ -5423,6 +5764,6 @@ const plugin = {
       return () => bridge.dispose();
     }
   }),
-  tui: initializeTui
+  tui: (api, options) => initializeTui(api, options)
 };
 export default plugin;

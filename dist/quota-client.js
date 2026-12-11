@@ -1,0 +1,89 @@
+import { createSignal } from "solid-js";
+import { QUOTA_TTL, quotaDeadline, quotaIdentityEvents, quotaRpc } from "./quota-rpc.js";
+/** One instance per TUI setup, shared by all visible quota views. */
+export function createQuotaClient(ctx, {
+  pendingMs = 750,
+  ttl = QUOTA_TTL
+} = {}) {
+  const [snapshot, setSnapshot] = createSignal({
+    providers: []
+  });
+  const [error, setError] = createSignal();
+  let visible = 0;
+  let disposed = false;
+  let request;
+  let timer;
+  let listeners = [];
+  async function read(refresh) {
+    if (disposed || !visible || request) return;
+    clearTimeout(timer);
+    const active = request = new AbortController();
+    let delay = ttl;
+    try {
+      const value = await quotaDeadline(active.signal, 16_000, signal => ctx.client.rpc(quotaRpc).read({
+        refresh
+      }, {
+        signal,
+        location: ctx.location
+      }));
+      if (request !== active) return;
+      setSnapshot(value);
+      setError(undefined);
+      if (value.providers.some(p => p.loading)) delay = pendingMs;
+    } catch {
+      if (request !== active) return;
+      // On a transport/discovery failure we cannot establish the current identity.
+      setSnapshot({
+        providers: []
+      });
+      setError("Quota service unavailable");
+    } finally {
+      if (request === active) {
+        request = undefined;
+        if (visible && !disposed) timer = setTimeout(() => void read(false), delay);
+      }
+    }
+  }
+  function clear() {
+    clearTimeout(timer);
+    request?.abort();
+    request = undefined;
+    setSnapshot({
+      providers: []
+    });
+    setError(undefined);
+  }
+  function stop() {
+    for (const off of listeners) off();
+    listeners = [];
+    clear();
+  }
+  return {
+    snapshot,
+    error,
+    refresh: () => {
+      void read(true);
+    },
+    watch() {
+      if (disposed) return () => {};
+      if (++visible === 1) {
+        // Typed subscriptions only: no session/content traffic and no RPC inside an event callback.
+        if (ctx.data?.on) listeners = quotaIdentityEvents.map(type => ctx.data.on(type, () => {
+          clear();
+          timer = setTimeout(() => void read(true), 0);
+        }));
+        void read(false);
+      }
+      let released = false;
+      return () => {
+        if (!released && !disposed && --visible === 0) stop();
+        released = true;
+      };
+    },
+    dispose() {
+      disposed = true;
+      visible = 0;
+      stop();
+    }
+  };
+}

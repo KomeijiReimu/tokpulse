@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-Token Pulse 在 OpenCode 侧栏显示会话 token 用量、缓存命中率、费用和任务耗时。
+Token Pulse 在 OpenCode 侧栏显示会话 token 用量、缓存命中率、费用、任务耗时，以及已接入供应商的额度。
 
 ![OpenCode 侧栏中的 Token Pulse 概览](docs/images/overall.jpg)
 
@@ -77,6 +77,7 @@ bun run build
 | --- | --- | --- |
 | 响应历史 | `/tps` | `Ctrl+Shift+T` |
 | 会话及子 agent 详情 | `/tps-details` | `Ctrl+Shift+Y` |
+| Token Pulse Quota 额度面板 | `/tps-quota` | — |
 
 也可从命令面板选择 **Token Pulse details** 打开详情。选择一个 agent 查看其用量，
 或查看整棵会话树的汇总。按 `Esc` 或 `Ctrl+C` 关闭。
@@ -85,6 +86,30 @@ bun run build
 <summary>预览会话详情面板</summary>
 
 ![会话汇总和各子 agent 的用量明细](docs/images/details.jpg)
+
+</details>
+
+### 供应商额度
+
+折叠时，已接入供应商的额度显示在 `time` 下方。展开 Token Pulse 后，各账号的余额和重置时间位于子 agent 列表之后。输入 `/tps-quota` 打开 **Token Pulse Quota** 面板，可查看全部读数或手动刷新。侧栏和面板共用查询结果；刷新失败时，已有读数会标出上次成功更新的时间。
+
+要查看 OpenAI 订阅额度，请在 `/connect` 中使用 Codex 浏览器或设备码登录。普通 OpenAI API key 和新版 **Sign in with ChatGPT** 登录无法查询 Codex 额度。订阅窗口显示剩余比例，余额保留原币种，本机用量推算的结果标为估算。
+
+Token Pulse 内置 23 个额度来源，适配自 [OpenCode Quota](https://github.com/slkiser/opencode-quota/tree/v6.3.0)（[MIT 许可证](vendor/quota/LICENSE)）。侧栏或额度面板打开时，插件会识别已连接的账号和支持的 API key 环境变量。在插件选项里设置 `"quota": false` 可关闭额度查询；设置 `"quota": {"disabledProviders": ["deepseek"]}` 可跳过指定来源。
+
+<details>
+<summary>启用 CLI、控制台、本地估算或自定义来源</summary>
+
+把来源 ID 加入 `options.quota.providers`，并在启动 OpenCode 的环境中配置对应输入：
+
+| 来源 ID | 配置 |
+| --- | --- |
+| `anthropic`（Claude CLI）、`alibaba-coding-plan`、`alibaba-token-plan` | 在 `TOKPULSE_QUOTA_CLAUDE_PATH` 或 `TOKPULSE_QUOTA_BL_PATH` 中填写对应 CLI 的绝对路径。 |
+| `anthropic-api`、`xiaomi` | 分别在 `ANTHROPIC_CONSOLE_COOKIE`、`MIMO_USAGE_COOKIE` 中设置控制台 Cookie。 |
+| `copilot`（账单报表） | 在 `TOKPULSE_QUOTA_COPILOT_TOKEN` 中设置有账单读取权限的令牌，用 `TOKPULSE_QUOTA_COPILOT_BILLING` 指定范围，例如 `{"tier":"business","organization":"acme"}`。 |
+| `cursor` | 用 `options.quota.cursorPlan` 指定套餐，例如 `"pro"`。额度根据本机记录的 OpenCode 请求估算。 |
+
+自定义来源的[定义格式](https://github.com/slkiser/opencode-quota/blob/v6.3.0/docs/readme/providers.md#custom-providers)支持远程 API 和本地估算。把定义组成 JSON 数组，写入环境变量 `TOKPULSE_QUOTA_CUSTOM`，然后在 `options.quota.custom` 中选用对应 ID，例如 `{"quota":{"custom":["my-gateway"]}}`。远程来源会把 API key 发往定义的 `url`；请核对地址，并在 `apiKeyEnv` 中填写存放密钥的**环境变量名**。
 
 </details>
 

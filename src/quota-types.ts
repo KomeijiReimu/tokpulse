@@ -1,0 +1,41 @@
+/** Display data only. Credentials and provider responses stay on the server. */
+export interface QuotaRow {
+  label: string;
+  value: string;
+  /** Epoch milliseconds. */
+  resetAt?: number;
+  summary?: boolean;
+}
+
+export interface QuotaAccount {
+  label: string;
+  active?: boolean;
+  checkedAt?: number;
+  stale?: boolean;
+  rows: QuotaRow[];
+  error?: string;
+}
+
+export interface QuotaProvider {
+  id: string;
+  label: string;
+  accounts: QuotaAccount[];
+  /** Epoch milliseconds of the last successful check. */
+  checkedAt?: number;
+  stale?: boolean;
+  error?: string;
+  loading?: boolean;
+}
+
+export interface QuotaSnapshot {
+  providers: QuotaProvider[];
+}
+
+/** A discovered source. Building this descriptor must not fetch its quota. */
+export interface QuotaSource {
+  id: string;
+  /** Opaque non-secret identity of the provider's selected connections. */
+  key: string;
+  label: string;
+  load(signal: AbortSignal): Promise<QuotaAccount[]>;
+}

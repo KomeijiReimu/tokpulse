@@ -28,6 +28,7 @@ import { normalizeAgentName } from "./agent-names.js";
 import { configuredHistoryPath, migrateDefaultLedgers, removeLegacyWriterLocks } from "./storage-paths.js";
 import { createScopeRegistry, coerceScopeEvidence, mergeScopeEvidence, type ScopeRegistry, type CompactScopeEvidence } from "./scope.js";
 import { createV2EventAdapter, isContentOnlyEvent, isV2ControlEvent, readV2Idle, type V2ServerContext } from "./v2-server.js";
+import { registerQuotaService } from "./quota-service.js";
 import { prepareLedgerPaths, acquireWriterLease, recoverHistoryFile, createReliableActivityWriter, createUsageCommitter,
   type ReliableActivityWriter, type UsageCommitter } from "./persistence.js";
 
@@ -2502,8 +2503,9 @@ export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> 
     },
   } as unknown as PluginInput;
   let hooks: Awaited<ReturnType<typeof server>>;
+  const quota = await registerQuotaService(ctx);
   try { hooks = await server(input, ctx.options); }
-  catch (error) { controller.abort(); backendController.abort(); adapter.clear(); throw error; }
+  catch (error) { controller.abort(); backendController.abort(); adapter.clear(); await quota?.dispose(); throw error; }
   // Execution transitions in the public stream can omit location even though
   // adjacent model-step events are scoped. Never discard their original time,
   // and never infer ownership from the frontend or the currently open route.
@@ -2595,7 +2597,6 @@ export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> 
     }
   };
   const receive = (event: AnyRecord) => {
-    if (!isV2ControlEvent(event.type)) return Promise.resolve();
     return enqueue(async () => {
     if (event.type === "server.connected") {
       if (connected) {
@@ -2669,12 +2670,20 @@ export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> 
       try {
         for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
           if (controller.signal.aborted) break;
+          const type = event.type;
+          if (!isV2ControlEvent(type)) {
+            switch (type) {
+              case "credential.updated": case "credential.switched": case "integration.updated": quota?.invalidate();
+            }
+            continue;
+          }
           await receive(event);
         }
       } catch (error) {
         if (!controller.signal.aborted) warn("V2 event subscription interrupted", error);
       }
       if (controller.signal.aborted) break;
+      quota?.invalidate(); // Credential notifications might have been missed during the gap.
       await enqueue(async () => {
         for (const entry of pending.values()) entry.controller?.abort();
         pending.clear(); lookups.length = 0; metadataCache.clear(); directories.clear(); metadataEpoch++; connected = false;
@@ -2692,12 +2701,15 @@ export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> 
   return async () => {
     controller.abort();
     for (const entry of pending.values()) entry.controller?.abort();
-    await subscription; await delivery;
-    // Known/scoped admitted events have now released any provable prefix.
-    // Remaining unknown-directory observations cannot safely be written.
-    pending.clear(); lookups.length = 0;
-    await Promise.allSettled(requests);
-    backendController.abort(); await drainBackend(); adapter.clear();
+    try { await quota?.dispose(); }
+    finally {
+      await subscription; await delivery;
+      // Known/scoped admitted events have now released any provable prefix.
+      // Remaining unknown-directory observations cannot safely be written.
+      pending.clear(); lookups.length = 0;
+      await Promise.allSettled(requests);
+      backendController.abort(); await drainBackend(); adapter.clear();
+    }
   };
 }
 

@@ -2,7 +2,8 @@ import type { Plugin } from "@opencode/plugin";
 import { classifyMessageMetadata, type CompactScopeEvidence } from "./scope.js";
 
 /** The Promise plugin API shipped in @opencode/plugin 2.0.27. */
-export type V2ServerContext = Pick<Plugin.Context, "location" | "options" | "session" | "event">;
+export type V2ServerContext = Pick<Plugin.Context, "location" | "options" | "session" | "event">
+  & Partial<Pick<Plugin.Context, "integration" | "rpc">>;
 type RecordValue = Record<string, any>;
 const object = (value: unknown): RecordValue | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? value as RecordValue : undefined;

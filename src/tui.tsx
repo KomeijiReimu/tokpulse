@@ -10,6 +10,8 @@ import type { JSX } from "@opentui/solid";
 import type { BindingConfig, BindingValue } from "@opencode-ai/plugin/tui";
 import { Plugin } from "@opencode/plugin/tui";
 import { createV2TuiBridge } from "./tui-v2.js";
+import { createQuotaClient } from "./quota-client.js";
+import type { QuotaProvider } from "./quota-types.js";
 import { tuiReadModel, disconnectTuiReadModel, parentProofPort, RevisionMap, TuiActivitySelection, activitySemanticIdentity, type ParentProofPort, type DisplayTerm } from "./tui-read-model.js";
 import { mergeTotalsSources } from "./source-ledgers.js";
 import { sessionSourcePort, sessionSourceDirectory, sessionSourcePaths, type SourceApi, type TuiSourceState, type TuiSourcePaths } from "./tui-source.js";
@@ -72,6 +74,8 @@ const HISTORY_ROUTE = "oc-tps-history";
 const HISTORY_MODE = "oc-tps.history";
 const COMMAND_NAME = "oc-tps.history";
 export const DETAILS_COMMAND_NAME = "oc-tps.details";
+const QUOTA_COMMAND_NAME = "oc-tps.quota";
+type QuotaClient = ReturnType<typeof createQuotaClient>;
 
 type ObjectRecord = Record<string, unknown>;
 function ownValue<Value>(dictionary: Readonly<Record<string, Value>> | undefined, key: string): Value | undefined {
@@ -683,6 +687,7 @@ export interface TuiOptions {
 }
 
 export interface RuntimeStore {
+  quota?: QuotaClient;
   sourceEpoch: number;
   sourceState: TuiSourceState;
   maxRecords: number;
@@ -4269,6 +4274,83 @@ export function createDetailsController(api: TuiPluginApi, store: RuntimeStore) 
   };
 }
 
+function compactQuota(provider: QuotaProvider, width: number): string {
+  const account = provider.accounts.find((item) => item.active) ?? provider.accounts.find((item) => item.rows.length) ?? provider.accounts[0];
+  const rows = account?.rows ?? [];
+  const summaries = rows.filter((row) => row.summary || (provider.id === "openai" && (row.label === "5h" || row.label === "Weekly")));
+  const fields = [`Quota: ${provider.label}`];
+  if (provider.accounts.length > 1 && account) fields.push(account.label);
+  for (const row of summaries.length ? summaries : rows.slice(0, 1)) fields.push(`${row.label}: ${row.value}`);
+  if (provider.stale || account?.stale) fields.push("Last known");
+  if (provider.error || account?.error) fields.push("Check failed");
+  else if (provider.accounts.some((item) => item !== account && item.stale)) fields.push("Other account stale");
+  else if (provider.accounts.some((item) => item.error)) fields.push("Account unavailable");
+  else if (provider.loading) fields.push("Checking");
+  else if (!rows.length) fields.push("Not reported");
+  return wrapMetricFields(fields, width);
+}
+
+const quotaTime = new Intl.DateTimeFormat("en-US", {
+  year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "shortOffset",
+}).format;
+
+/** Both expanded views read the same account/window data; values already carry the provider's units. */
+function QuotaProviderRows(props: { theme: TuiPluginApi["theme"]; provider: QuotaProvider }): JSX.Element {
+  const theme = props.theme.current;
+  const p = props.provider;
+  return <box flexDirection="column" width="100%" flexShrink={0}>
+    <text fg={theme.primary} wrapMode="word" flexShrink={0}><b>{p.label}</b></text>
+    {(p.stale || p.loading || p.checkedAt !== undefined) && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>
+      {[p.stale && "Last known", p.loading && "Checking", p.checkedAt !== undefined && `Checked ${quotaTime(p.checkedAt)}`].filter(Boolean).join(" · ")}
+    </text>}
+    {p.error && <text fg={theme.info} wrapMode="word" flexShrink={0}>{`Check failed: ${p.error}`}</text>}
+    {!p.accounts.length && !p.error && !p.loading && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>No quota reported</text>}
+    {p.accounts.map((account) => <box flexDirection="column" flexShrink={0} width="100%" paddingLeft={1}>
+      <text fg={theme.secondary} wrapMode="word" flexShrink={0}><b>{account.active ? `${account.label} (active)` : account.label}</b></text>
+      {(account.stale || (account.checkedAt !== undefined && account.checkedAt !== p.checkedAt)) && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>
+        {[account.stale && "Last known", account.checkedAt !== undefined && `Checked ${quotaTime(account.checkedAt)}`].filter(Boolean).join(" · ")}
+      </text>}
+      {account.error && <text fg={theme.info} wrapMode="word" flexShrink={0}>{`Check failed: ${account.error}`}</text>}
+      {!account.rows.length && !account.error && !p.loading && !p.error && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>No quota reported</text>}
+      {account.rows.map((row) => <>
+        <text fg={theme.text} wrapMode="word" flexShrink={0}>{row.label}: <b>{row.value}</b></text>
+        {row.resetAt !== undefined && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>{`Resets ${quotaTime(row.resetAt)}`}</text>}
+      </>)}
+    </box>)}
+  </box>;
+}
+
+export function TokenPulseQuota(props: { api: TuiPluginApi; client: QuotaClient }): JSX.Element {
+  const { api, client } = props;
+  onMount(() => { onCleanup(client.watch()); });
+  const [height, setHeight] = createSignal(api.renderer.height);
+  const resize = (_width: number, next: number) => setHeight(next);
+  if (typeof api.renderer.on === "function") {
+    api.renderer.on("resize", resize);
+    onCleanup(() => api.renderer.off("resize", resize));
+  }
+  const providers = () => client.snapshot().providers;
+  const theme = api.theme.current;
+  return <box flexDirection="column" width="100%" paddingX={1} height={Math.max(1, height() - Math.ceil(height() / 4) - 2)} overflow="hidden">
+    <text fg={theme.primary} flexShrink={0} wrapMode="word"><b>Token Pulse Quota</b></text>
+    <scrollbox flexGrow={1} flexShrink={1} minHeight={0} focusable scrollY scrollX={false}
+      viewportOptions={{ minHeight: 0, overflow: "hidden" }} contentOptions={{ flexDirection: "column", flexShrink: 0, gap: 1 }}
+      ref={(scroll) => { onMount(() => scroll.focus()); }}
+      onKeyDown={(key) => {
+        if (key.name !== "r" || key.ctrl || key.meta || key.shift || key.super || key.hyper) return;
+        key.preventDefault(); key.stopPropagation(); client.refresh();
+      }}>
+      {client.error() && <text fg={theme.info} wrapMode="word" flexShrink={0}>{`Quota check failed: ${client.error()}`}</text>}
+      {!providers().length && !client.error() && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>No quota sources to show.</text>}
+      {providers().map((provider) => <QuotaProviderRows theme={api.theme} provider={provider} />)}
+    </scrollbox>
+    <box flexDirection="row" flexWrap="wrap" flexShrink={0}>
+      <text fg={theme.accent} onMouseDown={(event) => { if (event.button === 0) client.refresh(); }}>[r] Refresh</text>
+      <text fg={theme.textMuted}>  esc close</text>
+    </box>
+  </box>;
+}
+
 export function registerTokenPulseCommands(api: TuiPluginApi, store: RuntimeStore, options: TuiOptions, openHistory: () => void) {
   const details = createDetailsController(api, store);
   // Palette and slash lookup happens in modal/autocomplete modes. Keep
@@ -4277,6 +4359,11 @@ export function registerTokenPulseCommands(api: TuiPluginApi, store: RuntimeStor
     commands: [
       { name: COMMAND_NAME, title: "Open token history", desc: "Open recent usage history for the current session", category: "Plugin", namespace: "palette", slashName: "tps", run: openHistory },
       { name: DETAILS_COMMAND_NAME, title: "Token Pulse details", desc: "Session usage, cache and task time", category: "Plugin", namespace: "palette", slashName: "tps-details", run: () => { details.open(); } },
+      ...(store.quota ? [{ name: QUOTA_COMMAND_NAME, title: "Token Pulse Quota", desc: "View account limits and reset times", category: "Plugin", namespace: "palette", slashName: "tps-quota", run: () => {
+        if (store.disposed || api.ui.dialog.open) return;
+        api.ui.dialog.replace(() => <TokenPulseQuota api={api} client={store.quota!} />);
+        api.ui.dialog.setSize("large");
+      } }] : []),
     ],
   });
   api.lifecycle.onDispose(commands);
@@ -4907,6 +4994,9 @@ function BottomContent(props: {
     return displayedSessionID(props.store, props.sessionID);
   });
   const visible = createMemo(() => { props.store.revision(); return scopeEligible(props.store, sessionID()); });
+  const quota = props.store.quota;
+  if (quota) createEffect(() => { if (visible()) onCleanup(untrack(() => quota.watch())); });
+  const providers = () => quota?.snapshot().providers ?? [];
   const view = createMemo((): AggregateView => {
     props.store.revision();
     return {
@@ -4985,6 +5075,10 @@ function BottomContent(props: {
         <text fg={props.api.theme.current.textMuted} width="100%" wrapMode="word" flexShrink={0}>
           {metricLabel()}
         </text>
+        {!expanded() && providers().map((provider) => <text fg={props.api.theme.current.secondary} wrapMode="word" flexShrink={0}>
+          {compactQuota(provider, metricWidth())}
+        </text>)}
+        {!expanded() && providers().length > 0 && quota?.error() && <text fg={props.api.theme.current.info} wrapMode="word" flexShrink={0}>Quota check failed</text>}
       </box>
       {sourceLabel() && <text fg={props.api.theme.current.textMuted} paddingX={1} width="100%" wrapMode="word" flexShrink={0}>{sourceLabel()}</text>}
       {expanded() && (!sessionID() ? (
@@ -5014,6 +5108,11 @@ function BottomContent(props: {
           {rows().length > 0 && <ChildAgentRows theme={props.api.theme} rows={rows()} />}
         </>
       ))}
+      {expanded() && providers().length > 0 && <box flexDirection="column" width="100%" paddingTop={1} flexShrink={0}>
+        <text fg={props.api.theme.current.accent} wrapMode="word" flexShrink={0}>QUOTA</text>
+        {quota?.error() && <text fg={props.api.theme.current.info} wrapMode="word" flexShrink={0}>{`Quota check failed: ${quota.error()}`}</text>}
+        {providers().map((provider) => <QuotaProviderRows theme={props.api.theme} provider={provider} />)}
+      </box>}
       </>}
     </box>
   );
@@ -5239,11 +5338,12 @@ export interface TuiRuntimeHandle {
   settled(): Promise<void>;
 }
 
-export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown): Promise<TuiRuntimeHandle | undefined> => {
+export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quota?: QuotaClient): Promise<TuiRuntimeHandle | undefined> => {
   const options = resolveOptions(rawOptions);
   if (!options.enabled) return;
 
   const store = createRuntimeStore(options.maxRecords);
+  store.quota = quota;
   const [sidebarSessionID, setSidebarSessionID] = createSignal<string>();
   const launchDirectory = api.state.path.worktree && api.state.path.worktree !== "/"
     ? api.state.path.worktree : api.state.path.directory;
@@ -5809,12 +5909,16 @@ const plugin = {
       const options = resolveOptions(context.options);
       if (!options.enabled) return;
       const bridge = createV2TuiBridge(context, tokenPulseBindings(options));
-      try { await initializeTui(bridge.api, context.options); }
+      try {
+        const quota = createQuotaClient(context);
+        bridge.api.lifecycle.onDispose(quota.dispose);
+        await initializeTui(bridge.api, context.options, quota);
+      }
       catch (error) { await bridge.dispose(); throw error; }
       return () => bridge.dispose();
     },
   }),
-  tui: initializeTui as TuiPlugin,
+  tui: ((api, options) => initializeTui(api, options)) as TuiPlugin,
 };
 
 export default plugin;

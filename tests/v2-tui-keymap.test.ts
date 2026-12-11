@@ -134,12 +134,14 @@ if (process.env.TOKPULSE_V2_KEYMAP_NATIVE !== "1") {
       const f = host(configured); const generation = f.activation();
       const options = resolveOptions({}); const bridge = createV2TuiBridge(generation.context, tokenPulseBindings(options));
       const store = createRuntimeStore(1); let histories = 0;
+      store.quota = { snapshot: () => ({ providers: [] }), error: () => undefined,
+        watch: () => () => {}, refresh() {}, dispose() {} };
       try {
         registerTokenPulseCommands(bridge.api, store, options, () => { histories++; });
         for (const mode of ["base", "modal", "autocomplete"]) {
           f.setMode(mode);
           const reachable = f.native.keymap.getCommands({ visibility: "reachable" });
-          for (const [id, slash] of [["oc-tps.history", "tps"], ["oc-tps.details", "tps-details"]]) {
+          for (const [id, slash] of [["oc-tps.history", "tps"], ["oc-tps.details", "tps-details"], ["oc-tps.quota", "tps-quota"]]) {
             assert.equal(reachable.find((command) => command.name === id)?.namespace, "palette");
             assert.equal(f.commands.get(id)?.palette, true);
             assert.equal(f.commands.get(id)?.slash?.name, slash);
@@ -158,6 +160,14 @@ if (process.env.TOKPULSE_V2_KEYMAP_NATIVE !== "1") {
         if (overridden) { f.native.host.press("g", { ctrl: true }); assert.equal(f.shown(), 1); }
         assert.equal(f.native.keymap.runCommand("oc-tps.details").ok, true);
         assert.equal(f.shown(), 1, "details does not replace another active dialog");
+        assert.equal(f.commands.get("oc-tps.quota")?.title, "Token Pulse Quota");
+        assert.equal(f.commands.get("oc-tps.quota")?.bind, false);
+        assert.equal(f.native.keymap.runCommand("oc-tps.quota").ok, true);
+        assert.equal(f.shown(), 1, "quota does not replace an active details dialog");
+        generation.context.ui.dialog.clear();
+        assert.equal(f.native.keymap.runCommand("oc-tps.quota").ok, true);
+        assert.equal(f.shown(), 2, "the independent quota command opens its own dialog");
+        assert.deepEqual([...f.commands.values()].flatMap((command) => command.slash ? [command.slash.name] : []).sort(), ["tps", "tps-details", "tps-quota"]);
       } finally { await bridge.dispose(); generation.deactivate(); store.disposeSignals(); f.disposeHost(); f.native.cleanup(); }
       assert.equal(f.live.size, 0);
     }

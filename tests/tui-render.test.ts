@@ -2,6 +2,8 @@ import type { TuiPluginApi } from "@opencode-ai/plugin/tui";
 import { BoxRenderable,RGBA,Renderable,ScrollBoxRenderable,SelectRenderable,TextRenderable } from "@opentui/core";
 import type { JSX } from "@opentui/solid";
 import { testRender,useRenderer } from "@opentui/solid";
+import { createSignal } from "solid-js";
+import type { QuotaSnapshot } from "../src/quota-types.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { writeFileSync } from "node:fs";
@@ -556,6 +558,114 @@ test("actual narrow sidebar preserves full metric fields and task time without e
   }
 });
 
+test("connected quota follows time in compact mode and every child in expanded mode at 20 and 32 columns", async () => {
+  const ui = await uiPromise!;
+  const store = readyStore(ui);
+  const api = host(80, 160);
+  const [snapshot, publish] = createSignal<QuotaSnapshot>({ providers: [] });
+  let watching = 0, starts = 0;
+  store.quota = { snapshot, error: () => undefined, watch: () => { starts++; watching++; return () => { watching--; }; }, refresh() {}, dispose() {} };
+  store.sourceState = { ...store.sourceState, status: "error", errors: { history: "unreadable" } };
+  store.records = [{ version: 1, messageID: "msg-child", sessionID: "research", model: "anthropic/claude", agent: "researcher",
+    time: { start: 1, completed: 2 }, cost: 0, tokens: { input: 3, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, samples: [] }];
+  store.sessionParents.set("research", "root");
+  const reset = new Date(2026, 11, 2, 13), checked = new Date(2026, 11, 2, 8), stale = new Date(2026, 11, 1, 14);
+  const zone = new Intl.DateTimeFormat("en-US", { timeZoneName: "shortOffset" }).formatToParts(reset).find((part) => part.type === "timeZoneName")!.value;
+  const data: QuotaSnapshot = { providers: [
+    { id: "openai", label: "Codex", checkedAt: +checked, accounts: [
+      { label: "Personal", stale: true, checkedAt: +stale, error: "Rate limited", rows: [{ label: "Daily", value: "3% left" }] },
+      { label: "Team", active: true, checkedAt: +checked, rows: [{ label: "5h", value: "81% left", summary: true, resetAt: +reset }, { label: "Weekly", value: "62% left" }, { label: "Plan", value: "Pro" }] }] },
+    { id: "credits", label: "Credits", stale: true, error: "Reconnect account", accounts: [{ label: "Work", rows: [{ label: "Balance", value: "12 USD", summary: true }, { label: "Balance", value: "15 CNY", summary: true }] }] },
+  ] };
+  const sidebar = ui.createTuiSlotPlugin(api, store, ui.resolveOptions({})).slots!.sidebar_content!;
+  let panel!: BoxRenderable;
+  const rendered = await testRender(() => {
+    api.renderer = useRenderer();
+    panel = new BoxRenderable(api.renderer, { width: 20, flexDirection: "column", flexShrink: 0 });
+    panel.add(sidebar({ theme: api.theme }, { session_id: "root" }) as unknown as Renderable);
+    return panel as unknown as JSX.Element;
+  }, { width: 80, height: 160 });
+  const frame = async () => {
+    await rendered.renderOnce(); await rendered.renderOnce();
+    const raw = rendered.captureCharFrame();
+    assert.ok(raw.split("\n").every((line) => !line.slice(panel.width).trim()), "no overflow outside the sidebar");
+    assert.doesNotMatch(raw, /…|\.\.\./);
+    return raw.replace(/[\s│]+/g, "");
+  };
+  try {
+    assert.doesNotMatch(await frame(), /quota/i);
+    assert.equal(watching, 1);
+    publish(data);
+    for (const width of [20, 32]) {
+      panel.width = width;
+      const compact = await frame();
+      assert.match(compact, /time--.*Quota:Codex.*5h:81%left.*Weekly:62%left.*Otheraccountstale.*Quota:Credits.*Balance:12USD.*Balance:15CNY.*Lastknown.*Checkfailed.*Unabletorefresh/);
+      for (const field of ["5h: 81% left", "Weekly: 62% left", "Balance: 12 USD", "Balance: 15 CNY"]) {
+        assert.ok(rendered.captureCharFrame().includes(field), `${width} columns: compact ${field} remains a whole field`);
+      }
+      assert.doesNotMatch(compact.split("Quota:Credits")[0], /Lastknown|Checkfailed/);
+      assert.doesNotMatch(compact, /Plan|Personal|Resets/);
+      ui.togglePulse(store);
+      const expanded = await frame();
+      assert.match(expanded, /CHILDAGENTS.*anthropic\/claude.*QUOTA.*Codex.*Personal.*Daily:3%left.*Team\(active\).*5h:81%left.*Resets.*Weekly:62%leftPlan:Pro/);
+      assert.ok(expanded.includes(`ResetsDec2,2026,13:00${zone}`));
+      assert.ok(expanded.includes(`CheckedDec2,2026,08:00${zone}`));
+      assert.match(expanded, /PersonalLastknown.*CheckedDec1,2026,14:00GMT.*Checkfailed:RatelimitedDaily:3%left/);
+      assert.doesNotMatch(expanded.split("Personal")[0].split("QUOTA")[1], /Lastknown/);
+      assert.doesNotMatch(expanded.split("Team(active)")[1].split("Credits")[0], /Lastknown/);
+      assert.match(expanded, /Credits.*Checkfailed:Reconnectaccount.*Balance:12USDBalance:15CNY/);
+      assert.equal(expanded.match(/Codex/g)?.length, 1);
+      ui.togglePulse(store);
+    }
+    const codex = data.providers[0];
+    publish({ providers: [{ ...codex, accounts: codex.accounts.map((account, i) => ({ ...account, active: i === 0 })) }] });
+    assert.match(await frame(), /Quota:Codex.*Personal.*Daily:3%left.*Lastknown.*Checkfailed/);
+    assert.equal(starts, 1, "expansion, clock and snapshot updates must not restart polling");
+    ui.cacheSessionParentFromEvent(store, { type: "session.updated", properties: { info: { id: "root", agent: "historian" } } });
+    store.bump(); assert.doesNotMatch(await frame(), /Quota|TokenPulse/);
+    assert.equal(watching, 0, "hiding a mounted sidebar releases its subscription");
+  } finally { rendered.renderer.destroy(); store.disposeSignals(); }
+});
+
+test("native Token Pulse Quota panel keeps refresh reachable and scrolls account limits, errors and reset times", async () => {
+  const ui = await uiPromise!;
+  const api = host(32, 16);
+  const [snapshot, publish] = createSignal<QuotaSnapshot>({ providers: [] });
+  const [error, setError] = createSignal<string>();
+  let watchers = 0, refreshes = 0;
+  const client = { snapshot, error, watch: () => { watchers++; return () => { watchers--; }; }, refresh() { refreshes++; }, dispose() {} };
+  const rendered = await testRender(() => {
+    api.renderer = useRenderer();
+    return ui.TokenPulseQuota({ api, client });
+  }, { width: 32, height: 16 });
+  try {
+    await rendered.renderOnce();
+    assert.match(rendered.captureCharFrame(), /Token Pulse Quota[\s\S]*No quota sources to show\.[\s\S]*\[r\] Refresh/);
+    assert.equal(watchers, 1);
+    setError("Service unreachable"); await rendered.renderOnce();
+    assert.match(rendered.captureCharFrame(), /Service\s+unreachable/);
+    assert.doesNotMatch(rendered.captureCharFrame(), /No quota sources/);
+    setError(undefined);
+    publish({ providers: [{ id: "example", label: "Usage", accounts: Array.from({ length: 10 }, (_, i) => ({
+      label: `Account ${i + 1}`, rows: i === 9 ? [] : [{ label: "Remaining", value: `${i + 5} calls` }], ...(i === 9 ? { error: "Sign in again" } : {}) })) }] });
+    await rendered.renderOnce(); await rendered.renderOnce();
+    const content = rendered.renderer.root.getChildren()[0];
+    const scroll = content.getChildren().find((node) => node instanceof ScrollBoxRenderable) as ScrollBoxRenderable;
+    assert.ok(scroll.focused && scroll.scrollHeight > scroll.viewport.height);
+    assert.match(rendered.captureCharFrame(), /Remaining: 5 calls/);
+    rendered.mockInput.pressArrow("down"); await rendered.renderOnce(); assert.ok(scroll.scrollTop > 0);
+    scroll.scrollTo(scroll.scrollHeight); await rendered.renderOnce();
+    assert.match(rendered.captureCharFrame(), /Token Pulse Quota[\s\S]*Account 10[\s\S]*Sign in again[\s\S]*\[r\] Refresh/);
+    const refresh = content.getChildren().at(-1)!.getChildren()[0];
+    await rendered.mockMouse.click(refresh.x + 1, refresh.y);
+    rendered.mockInput.pressKey("r");
+    assert.equal(refreshes, 2, "both click and plain r request a refresh");
+    rendered.mockInput.pressKey("r", { ctrl: true }); assert.equal(refreshes, 2);
+    assert.equal(watchers, 1);
+  } finally { rendered.renderer.destroy(); }
+  assert.equal(watchers, 0, "closing the panel stops its subscription");
+});
+
 test("narrow child rows preserve full agent names, IDs, models, counts and units across root and child routes", async () => {
   const ui = (await uiPromise)!;
   const sessionID = "ses_eee872613ffeAXfSAWtXsJbYB4";
@@ -903,10 +1013,15 @@ test("V2 TUI scrollable sidebar, history and details preserve native layout and 
   let sidebarContent: any;
   let page: any;
   let dialog: () => JSX.Element = () => null;
+  let dialogClosed: (() => void) | undefined;
+  const quotaReads: boolean[] = [];
   const layers: any[] = [];
   const context = {
     options: { maxRecords: 100 }, location: { directory }, app: { version: "2.0.27" },
-    client: { message: { list: async () => ({ data: [], cursor: {} }) },
+    client: { rpc: (definition: { id: string }) => { assert.equal(definition.id, "tokpulse-quota"); return {
+        read: async ({ refresh }: { refresh: boolean }) => { quotaReads.push(refresh); return { providers: [{ id: "openai", label: "Codex",
+          accounts: [{ label: "Work", rows: [{ label: "5h", value: "78% left", summary: true }] }] }] }; },
+      }; }, message: { list: async () => ({ data: [], cursor: {} }) },
       session: { list: async () => ({ data: [], cursor: {} }) } },
     renderer: { width: 120, height: 100 },
     theme: { hue: { interactive: { 500: color }, accent: { 500: color } },
@@ -918,13 +1033,14 @@ test("V2 TUI scrollable sidebar, history and details preserve native layout and 
     keymap: { layer(factory: () => unknown) { layers.push(factory()); }, mode: { current: () => "base", push: () => () => {} } },
     ui: { slot(claim: any) { sidebarContent = claim; return () => {}; },
       router: { register(value: any) { page = value; return () => {}; }, current: () => ({ type: "session", sessionID: "root" }), navigate: () => {} },
-      dialog: { show(render: () => JSX.Element) { dialog = render; }, set: () => {}, clear: () => { dialog = () => null; } }, toast: { show: () => {} } },
+      dialog: { show(render: () => JSX.Element, closed: () => void) { dialog = render; dialogClosed = closed; }, set: () => {}, clear: () => { dialogClosed?.(); dialogClosed = undefined; dialog = () => null; } }, toast: { show: () => {} } },
   };
   let cleanup: (() => void | Promise<void>) | undefined;
   const renders: Awaited<ReturnType<typeof testRender>>[] = [];
   try {
     cleanup = await ui.default.setup(context as any) as () => Promise<void>;
     assert.equal(sidebarContent.append, "sidebar.content");
+    assert.deepEqual(quotaReads, [], "setup does not poll without a mounted quota view");
     const store = ui.__testRuntimeStores.at(-1)!;
     let seq = 0;
     const send = (type: string, data: any, elapsed: number) => { now += elapsed; listener({ details: {
@@ -948,11 +1064,20 @@ test("V2 TUI scrollable sidebar, history and details preserve native layout and 
       const collapsed = rendered.captureCharFrame();
       assert.match(collapsed, /\+ Token Pulse/); assert.match(collapsed, /66 total/);
       assert.match(collapsed, /cache 39%/); assert.match(collapsed, /time --/); noSpeed(collapsed);
+      assert.match(collapsed, /Quota: Codex · 5h: 78% left/);
+      layers[0].commands.find((command: any) => command.id === "oc-tps.quota").run();
+      const quotaDialog = await testRender(dialog, { width: 120, height: 100 }); renders.push(quotaDialog);
+      await quotaDialog.renderOnce();
+      assert.match(quotaDialog.captureCharFrame(), /Token Pulse Quota[\s\S]*5h: 78% left/);
+      assert.deepEqual(quotaReads, [false], "overlapping sidebar and dialog share a single read");
+      quotaDialog.mockInput.pressKey("r"); await quotaDialog.renderOnce(); assert.deepEqual(quotaReads, [false, true]);
+      quotaDialog.renderer.destroy(); renders.pop(); context.ui.dialog.clear();
       const header = rendered.renderer.root.getChildren()[0].getChildren()[0];
       await rendered.mockMouse.click(header.x + 1, header.y); await rendered.renderOnce();
       const expanded = rendered.captureCharFrame();
       assert.match(expanded, /SESSION ONLY/); assert.match(expanded, /INCLUDING\s+SUBAGENTS/);
       assert.match(expanded, /CHILD AGENTS/); assert.match(expanded, /review/); noSpeed(expanded);
+      assert.match(expanded, /CHILD AGENTS[\s\S]*fixture-model[\s\S]*QUOTA[\s\S]*Codex/);
       const dataRevision = store.revision();
       for (let i = 0; i < 20; i++) store.tick(); await rendered.renderOnce();
       assert.equal(store.revision(), dataRevision);
@@ -975,6 +1100,18 @@ test("V2 TUI scrollable sidebar, history and details preserve native layout and 
     assert.ok(pulse.y < pulseY, "Pulse moves with the list when it scrolls");
     assert.equal(fixedFooter.y, footerY, "Only the host's footer remains fixed");
     noSpeed(list.captureCharFrame());
+    const parents = new Map(store.sessionParents), sessions = { ...store.totalsLedger.sessions };
+    for (let i = 0; i < 12; i++) {
+      parents.set(`worker-${i}`, "root");
+      sessions[`worker-${i}`] = { tokens: { input: 1, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0, responseCount: 1 };
+    }
+    store.sessionParents = parents; store.totalsLedger = { ...store.totalsLedger, sessions };
+    ui.togglePulse(store); await list.renderOnce(); await list.renderOnce();
+    assert.doesNotMatch(list.captureCharFrame(), /78% left/);
+    assert.ok(descendants(sidebarScroll.content).some((node) => node instanceof TextRenderable && node.plainText.includes("worker-11")));
+    sidebarScroll.scrollTo(sidebarScroll.scrollHeight); await list.renderOnce();
+    assert.match(list.captureCharFrame(), /QUOTA[\s\S]*Codex[\s\S]*78% left[\s\S]*HOST FOOTER/);
+    assert.equal(fixedFooter.y, footerY);
     list.renderer.destroy(); renders.pop();
     layers[0].commands.find((command: any) => command.id === "oc-tps.details").run();
     const details = await testRender(dialog, { width: 120, height: 100 }); renders.push(details);

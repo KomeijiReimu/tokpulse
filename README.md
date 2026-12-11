@@ -2,8 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
-Token Pulse shows session token usage, cache hit rate, cost, and task time in
-OpenCode's sidebar.
+Token Pulse shows session token usage, cache hit rate, cost, task time, and
+provider quotas in OpenCode's sidebar.
 
 ![Token Pulse summary in the OpenCode sidebar](docs/images/overall.jpg)
 
@@ -84,6 +84,7 @@ descendants.
 | --- | --- | --- |
 | Response history | `/tps` | `Ctrl+Shift+T` |
 | Session and child-agent details | `/tps-details` | `Ctrl+Shift+Y` |
+| Token Pulse Quota | `/tps-quota` | — |
 
 Details are also available through **Token Pulse details** in the command
 palette. Select an agent to inspect its usage, or use the tree summary for the
@@ -93,6 +94,48 @@ combined total. Press `Esc` or `Ctrl+C` to close.
 <summary>Preview the session details panel</summary>
 
 ![Session totals and child-agent breakdown](docs/images/details.jpg)
+
+</details>
+
+### Provider quotas
+
+Connected providers appear below `time` in the collapsed sidebar. Expand Token
+Pulse to see their accounts, reset times, and balances below the child agents.
+Open **Token Pulse Quota** (`/tps-quota`) to see all readings or refresh them.
+The sidebar and panel share the results, including the time of the last good
+reading when a refresh fails.
+
+For OpenAI subscription limits, use a Codex browser or device-code login in
+`/connect`. An OpenAI API key and the newer **Sign in with ChatGPT** connection
+do not grant access to the Codex quota endpoint. Each provider keeps its own
+units: a subscription window shows remaining capacity, a balance keeps its
+currency, and a local estimate is labelled as an estimate.
+
+Token Pulse includes 23 built-in sources, adapted from
+[OpenCode Quota](https://github.com/slkiser/opencode-quota/tree/v6.3.0)
+([MIT license](vendor/quota/LICENSE)). Connected accounts and supported API-key
+environment variables are discovered while a quota view is open. Use the plugin
+option `"quota": false` to turn quota checks off, or
+`"quota": {"disabledProviders": ["deepseek"]}` to skip specific sources.
+
+<details>
+<summary>Enable a CLI, dashboard, local estimate, or custom provider</summary>
+
+Add the source ID to `options.quota.providers`, then configure its input in the
+environment that launches OpenCode:
+
+| Source ID | Input |
+| --- | --- |
+| `anthropic` (Claude CLI), `alibaba-coding-plan`, `alibaba-token-plan` | Absolute path to your CLI in `TOKPULSE_QUOTA_CLAUDE_PATH` or `TOKPULSE_QUOTA_BL_PATH`. |
+| `anthropic-api`, `xiaomi` | Dashboard cookie in `ANTHROPIC_CONSOLE_COOKIE` or `MIMO_USAGE_COOKIE`, respectively. |
+| `copilot` (billing reports) | Set `TOKPULSE_QUOTA_COPILOT_TOKEN` to a billing token and `TOKPULSE_QUOTA_COPILOT_BILLING` to the billing scope, e.g. `{"tier":"business","organization":"acme"}`. |
+| `cursor` | Set `options.quota.cursorPlan` to your plan (for example `"pro"`). Estimates use recorded OpenCode requests on this machine. |
+
+For a custom source, set `TOKPULSE_QUOTA_CUSTOM` to a JSON array of
+[provider definitions](https://github.com/slkiser/opencode-quota/blob/v6.3.0/docs/readme/providers.md#custom-providers).
+Select the IDs in `options.quota.custom`, for example `{"quota":{"custom":["my-gateway"]}}`.
+A remote definition sends its API key to its `url`: verify the destination and
+put the **name** of the key's environment variable in `apiKeyEnv`, not the key itself.
 
 </details>
 

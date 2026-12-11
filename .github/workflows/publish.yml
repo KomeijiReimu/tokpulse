@@ -65,6 +65,7 @@ jobs:
             assert.equal(typeof tui?.setup, "function", "Missing TUI setup export");
           '
           bun x --no-install tokpulse --help
+          env -i PATH="$PATH" HOME="$consumer" TMPDIR="$RUNNER_TEMP" bun "$GITHUB_WORKSPACE/scripts/smoke-quota.mjs"
 
       - name: Smoke test standalone installer
         run: |
