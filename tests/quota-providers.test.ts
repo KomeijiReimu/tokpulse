@@ -116,6 +116,23 @@ test("account set keys reflect metadata alone; concurrent workspaces resolve onl
   );
 });
 
+test("OpenAI token-sharing login status is panel-only; API-key status is unchanged", async () => {
+  const { ctx } = fixture([["openai", "oauth", "ChatGPT"], ["openai", "key", "API"]], {}, "fixture-credential", {
+    methodID: "chatgpt-token-sharing",
+  });
+  const [source] = await discoverQuotaSources(ctx, {});
+  let requests = 0;
+  await transport(() => { requests++; throw Error("Unexpected network request"); }, async () => {
+    const [chatgpt, api] = await source.load(signal);
+    assert.equal(chatgpt.panelOnly, true);
+    assert.match(chatgpt.rows[0].value, /unavailable for Sign in with ChatGPT/);
+    assert.equal(chatgpt.error, undefined);
+    assert.equal(api.panelOnly, undefined);
+    assert.match(api.rows[0].value, /unavailable for API key/);
+    assert.equal(requests, 0);
+  });
+});
+
 const mini = {
   base_resp: { status_code: 0 },
   model_remains: [
@@ -256,6 +273,7 @@ for (const [id, integration, method, host, reply, expected] of samples)
           accounts.some((a) => a.rows.some((r) => r.value.includes(expected))),
           JSON.stringify(accounts),
         );
+        assert.ok(accounts.every(a => !a.panelOnly), "real quota readings remain visible in the sidebar");
         assert.ok(!JSON.stringify(accounts).includes("fixture-credential"));
       },
     );

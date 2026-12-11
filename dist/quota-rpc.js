@@ -25,6 +25,7 @@ const account = {
   properties: {
     label: text,
     active: flag,
+    panelOnly: flag,
     error: text,
     checkedAt: number,
     stale: flag,

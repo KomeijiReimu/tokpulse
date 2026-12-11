@@ -4996,7 +4996,11 @@ function BottomContent(props: {
   const visible = createMemo(() => { props.store.revision(); return scopeEligible(props.store, sessionID()); });
   const quota = props.store.quota;
   if (quota) createEffect(() => { if (visible()) onCleanup(untrack(() => quota.watch())); });
-  const providers = () => quota?.snapshot().providers ?? [];
+  const providers = createMemo(() => (quota?.snapshot().providers ?? []).flatMap((provider) => {
+    const accounts = provider.accounts.filter((account) => !account.panelOnly);
+    if (accounts.length === provider.accounts.length) return [provider]; // Includes a first check with no known accounts yet.
+    return accounts.length || provider.error ? [{ ...provider, accounts }] : [];
+  }));
   const view = createMemo((): AggregateView => {
     props.store.revision();
     return {

@@ -83,7 +83,7 @@ export function createQuotaService(discover, {
             if (account.rows.length || accounts.some((other, j) => i !== j && other.label === account.label)) return account;
             const matches = prior.filter(old => old.label === account.label);
             const old = matches.length === 1 ? matches[0] : undefined;
-            return old?.rows.length && old.checkedAt !== undefined ? {
+            return old?.rows.length && !old.panelOnly && old.checkedAt !== undefined ? {
               ...account,
               rows: old.rows,
               checkedAt: old.checkedAt,

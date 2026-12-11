@@ -4587,7 +4587,14 @@ function BottomContent(props) {
   if (quota) createEffect(() => {
     if (visible()) onCleanup(untrack(() => quota.watch()));
   });
-  const providers = () => quota?.snapshot().providers ?? [];
+  const providers = createMemo(() => (quota?.snapshot().providers ?? []).flatMap(provider => {
+    const accounts = provider.accounts.filter(account => !account.panelOnly);
+    if (accounts.length === provider.accounts.length) return [provider]; // Includes a first check with no known accounts yet.
+    return accounts.length || provider.error ? [{
+      ...provider,
+      accounts
+    }] : [];
+  }));
   const view = createMemo(() => {
     props.store.revision();
     return {

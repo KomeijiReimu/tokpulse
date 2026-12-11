@@ -107,7 +107,8 @@ reading when a refresh fails.
 
 For OpenAI subscription limits, use a Codex browser or device-code login in
 `/connect`. An OpenAI API key and the newer **Sign in with ChatGPT** connection
-do not grant access to the Codex quota endpoint. Each provider keeps its own
+do not grant access to the Codex quota endpoint. For **Sign in with ChatGPT**,
+the login status appears only in `/tps-quota`. Each provider keeps its own
 units: a subscription window shows remaining capacity, a balance keeps its
 currency, and a local estimate is labelled as an estimate.
 

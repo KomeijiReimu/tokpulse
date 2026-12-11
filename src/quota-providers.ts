@@ -251,9 +251,13 @@ async function readAccount(
                   ? "Local usage data unavailable"
                   : "Quota unavailable"))
         : undefined;
+      // The token-sharing OAuth adapter returns only a local status, not a reading.
+      const panelOnly = id === "openai" && login?.connection.method === "oauth" && !error &&
+        a.rows.length > 0 && a.rows.every(row => row.type === "status" && row.method === "local_estimation");
       return {
         label: clean(login ? login.connection.label || a.name : a.name) + (localEstimate ? " (local estimate)" : ""),
         ...(login?.active !== undefined ? { active: login.active } : {}),
+        ...(panelOnly ? { panelOnly: true } : {}),
         rows,
         ...(error ? { error } : {}),
       };

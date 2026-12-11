@@ -10,6 +10,8 @@ export interface QuotaRow {
 export interface QuotaAccount {
   label: string;
   active?: boolean;
+  /** Keep an informational login status in the quota panel, not the sidebar. */
+  panelOnly?: boolean;
   checkedAt?: number;
   stale?: boolean;
   rows: QuotaRow[];

@@ -627,6 +627,59 @@ test("connected quota follows time in compact mode and every child in expanded m
   } finally { rendered.renderer.destroy(); store.disposeSignals(); }
 });
 
+test("panel-only quota accounts stay in the panel without hiding real sidebar readings or failures", async () => {
+  const ui = await uiPromise!;
+  const provider = { id: "example", label: "Usage service" };
+  const status = "ChatGPT quota unavailable for Sign in with ChatGPT";
+  const detail = { label: "Managed login", active: true, panelOnly: true, rows: [{ label: "Status", value: status, summary: true }] };
+  for (const surface of ["folded", "expanded", "panel"] as const) {
+    const api = host(80, 80);
+    const store = readyStore(ui);
+    store.pulseExpanded = surface === "expanded";
+    const [snapshot, publish] = createSignal<QuotaSnapshot>({ providers: [{ ...provider, loading: true, accounts: [] }] });
+    let reads = 0;
+    const client = store.quota = { snapshot: () => { reads++; return snapshot(); }, error: () => undefined, watch: () => () => {}, refresh() {}, dispose() {} };
+    const sidebar = ui.createTuiSlotPlugin(api, store, ui.resolveOptions({})).slots!.sidebar_content!;
+    const rendered = await testRender(() => {
+      api.renderer = useRenderer();
+      return surface === "panel" ? ui.TokenPulseQuota({ api, client }) : sidebar({ theme: api.theme }, { session_id: "root" });
+    }, { width: 80, height: 80 });
+    const frame = async () => {
+      await rendered.renderOnce(); await rendered.renderOnce();
+      return rendered.captureCharFrame().replace(/\s+/g, " ");
+    };
+    try {
+      assert.match(await frame(), /Usage service.*Checking/, `${surface}: first check before account discovery`);
+      for (const loading of [false, true]) {
+        publish({ providers: [{ ...provider, loading, accounts: [detail] }] });
+        const only = await frame();
+        assert.equal(only.includes(status), surface === "panel", `${surface}: panel-only status visibility`);
+        if (surface === "panel") assert.match(only, /Usage service.*Managed login \(active\).*Status:/);
+        else assert.doesNotMatch(only, /quota|Usage service|Managed login|Checking|Not reported/i);
+      }
+      publish({ providers: [{ ...provider, accounts: [detail,
+        { label: "Offline", error: "Sign in again", rows: [] },
+        { label: "Work", rows: [{ label: "Balance", value: "0 USD", summary: true }] },
+      ] }] });
+      const mixed = await frame();
+      if (surface === "folded") assert.match(mixed, /Quota: Usage service.*Work.*Balance: 0 USD.*Account unavailable/);
+      else assert.match(mixed, /Offline.*Check failed: Sign in again.*Work.*Balance: 0 USD/);
+      assert.equal(mixed.includes(status), surface === "panel", `${surface}: mixed account status visibility`);
+      if (surface !== "panel") {
+        assert.doesNotMatch(mixed, /Managed login/);
+        const before = reads;
+        store.bump(); store.tick(); await frame();
+        assert.equal(reads, before, "session and clock updates do not re-read quota");
+      }
+      publish({ providers: [{ ...provider, error: "Provider offline", accounts: [detail] }] });
+      const failed = await frame();
+      assert.match(failed, surface === "folded" ? /Quota: Usage service.*Check failed/ : /Usage service.*Check failed: Provider offline/);
+      assert.equal(failed.includes(status), surface === "panel", `${surface}: cached status visibility on failure`);
+      if (surface !== "panel") assert.doesNotMatch(failed, /Managed login|No quota reported/);
+    } finally { rendered.renderer.destroy(); store.disposeSignals(); }
+  }
+});
+
 test("native Token Pulse Quota panel keeps refresh reachable and scrolls account limits, errors and reset times", async () => {
   const ui = await uiPromise!;
   const api = host(32, 16);

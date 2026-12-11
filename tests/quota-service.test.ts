@@ -69,13 +69,15 @@ test("account failures retain only unambiguous same-identity rows and their orig
     const first = await load();
     assert.equal(first.checkedAt, undefined); assert.deepEqual(first.accounts, [bad("only")]);
     result = ["only", "old dup", "old dup", "new dup", "still good"].flatMap(accounts); time = 10_000;
+    result.push({ label: "info", panelOnly: true, rows: [{ label: "Status", value: "Login hint" }] });
     assert.ok((await load()).accounts.every(a => a.checkedAt === time));
-    result = [bad("only"), bad("old dup"), bad("new dup"), bad("new dup"), ...accounts("still good")]; time += 10_000;
+    result = [bad("only"), bad("old dup"), bad("new dup"), bad("new dup"), ...accounts("still good"), bad("info")]; time += 10_000;
     const mixed = await load();
     assert.equal(mixed.checkedAt, time);
     assert.deepEqual(mixed.accounts[0], { ...bad("only"), rows: accounts("only")[0].rows, checkedAt: 10_000, stale: true });
     assert.ok(mixed.accounts.slice(1, 4).every(a => !a.rows.length && a.checkedAt === undefined && !a.stale));
     assert.equal(mixed.accounts[4].checkedAt, time);
+    assert.deepEqual(mixed.accounts[5], bad("info"), "a login hint is not a last-known quota reading");
     result = [bad("only")]; time += 10_000;
     const stale = await load(); assert.equal(stale.checkedAt, 10_000); assert.ok(stale.stale);
     assert.deepEqual(stale.accounts, [mixed.accounts[0]]);
