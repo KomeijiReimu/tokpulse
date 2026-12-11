@@ -91,8 +91,9 @@ const uiPromise = nativeChild ? loadRenderedTui() : undefined;
 
 function host(width: number, height: number, child = false): TuiPluginApi {
   const color = RGBA.fromHex("#eeeeee");
+  const feedback: Record<string, RGBA> = { error: RGBA.fromHex("#ef7d79"), warning: RGBA.fromHex("#e5b76c"), success: RGBA.fromHex("#78ca9a") };
   return {
-    theme: { current: new Proxy({}, { get: () => color }) },
+    theme: { current: new Proxy(feedback, { get: (tokens, key: string) => tokens[key] ?? color }) },
     renderer: { width, height },
     state: { session: { get: () => child ? { parentID: "root" } : undefined } },
   } as unknown as TuiPluginApi;
@@ -627,6 +628,72 @@ test("connected quota follows time in compact mode and every child in expanded m
   } finally { rendered.renderer.destroy(); store.disposeSignals(); }
 });
 
+test("native remaining bars keep exact readings, align windows and reflow at 20 and 32 columns on every quota surface", async () => {
+  const ui = await uiPromise!;
+  const rows = [
+    { label: "5h", value: "0% left", percentRemaining: 0 },
+    { label: "Weekly", value: "25% left · 75 calls / 100 calls · 25 calls left", percentRemaining: 25, resetAt: Date.UTC(2026, 11, 2) },
+    { label: "Daily", value: "100% left", percentRemaining: 100 },
+    { label: "Balance", value: "0 USD" }, { label: "Status", value: "Eligible for 90% discount" },
+  ].map((row) => ({ ...row, summary: true }));
+  for (const surface of ["folded", "expanded", "panel"] as const) {
+    const api = host(32, 160);
+    const store = readyStore(ui);
+    store.pulseExpanded = surface === "expanded";
+    const data = { providers: [{ id: "meter", label: "Meter", accounts: [{ label: "Work", rows }] }] };
+    const [snapshot, publish] = createSignal<QuotaSnapshot>(data);
+    let reads = 0, watches = 0;
+    const client = store.quota = { snapshot: () => { reads++; return snapshot(); }, error: () => undefined, watch: () => { watches++; return () => {}; }, refresh() {}, dispose() {} };
+    const sidebar = ui.createTuiSlotPlugin(api, store, ui.resolveOptions({})).slots!.sidebar_content!;
+    const rendered = await testRender(() => {
+      api.renderer = useRenderer();
+      return surface === "panel" ? ui.TokenPulseQuota({ api, client }) : sidebar({ theme: api.theme }, { session_id: "root" });
+    }, { width: 32, height: 160 });
+    try {
+      await rendered.renderOnce();
+      const beforeReads = reads;
+      for (const width of [20, 32]) {
+        rendered.resize(width, 160);
+        await rendered.renderOnce(); await rendered.renderOnce();
+        const frame = rendered.captureCharFrame();
+        const lines = frame.split("\n").filter((line) => /[━┄]/.test(line));
+        assert.equal(lines.length, 3, `${surface} at ${width}: only genuine remaining percentages have bars`);
+        const bars = lines.map((line) => line.match(/[━┄]+/)![0]);
+        const cells = bars[0].length;
+        assert.ok(cells >= 4);
+        assert.deepEqual(bars, ["┄".repeat(cells), "━".repeat(Math.round(cells / 4)) + "┄".repeat(cells - Math.round(cells / 4)), "━".repeat(cells)]);
+        assert.equal(new Set(lines.map((line) => line.search(/[━┄]/))).size, 1, "aligned starts across windows");
+        const spans = rendered.captureSpans().lines.flatMap((line) => line.spans);
+        for (const [i, { label, value }] of rows.slice(0, 3).entries()) {
+          const reading = value.split(" · ")[0];
+          const color = [api.theme.current.error, api.theme.current.warning, api.theme.current.success][i];
+          assert.ok(spans.some((span) => span.text.trim() === reading && span.fg.equals(color)), "remaining-level color on the numeric reading, even when the fill is empty");
+          assert.ok(lines[i].includes(reading), `${surface} at ${width}: keeps ${reading} beside the bar`);
+          assert.equal(frame.match(new RegExp(`\\b${reading}\\b`, "g"))?.length, 1, `no duplicate ${reading}`);
+          assert.ok(frame.includes(`${label}:`));
+          if (width === 32) assert.ok(lines[i].includes(`${label}:`), "roomy metrics fit on one line");
+        }
+        const text = frame.replace(/\s/g, "");
+        assert.match(text, /75calls\/100calls·?25callsleft/);
+        assert.match(text, /Balance:0USD.*Status:Eligiblefor90%discount/);
+        assert.equal(text.includes("Resets"), surface !== "folded");
+        assert.doesNotMatch(frame.slice(frame.indexOf("Meter")), /…|\.\.\./);
+      }
+      assert.equal(reads, beforeReads, "resizing uses cached readings");
+      rendered.resize(20, 160);
+      publish({ providers: [{ id: "meter", label: "Meter", accounts: [{ label: "Work", rows: [
+        { label: "Weekly 团队 allowance", value: "0.25% left · 1 request", percentRemaining: 0.25 },
+      ] }] }] });
+      await rendered.renderOnce(); await rendered.renderOnce();
+      assert.match(rendered.captureCharFrame().replace(/\s/g, ""), /Weekly团队allowance:━┄+0\.25%left1request/);
+      publish({ providers: [{ id: "meter", label: "Meter", accounts: [{ label: "Work", rows: rows.slice(3) }] }] });
+      await rendered.renderOnce();
+      assert.doesNotMatch(rendered.captureCharFrame(), /[━┄]/, "status mentioning a percentage and currency balances are not meters");
+      assert.equal(watches, 1);
+    } finally { rendered.renderer.destroy(); store.disposeSignals(); }
+  }
+});
+
 test("panel-only quota accounts stay in the panel without hiding real sidebar readings or failures", async () => {
   const ui = await uiPromise!;
   const provider = { id: "example", label: "Usage service" };
@@ -1073,12 +1140,14 @@ test("V2 TUI scrollable sidebar, history and details preserve native layout and 
     options: { maxRecords: 100 }, location: { directory }, app: { version: "2.0.27" },
     client: { rpc: (definition: { id: string }) => { assert.equal(definition.id, "tokpulse-quota"); return {
         read: async ({ refresh }: { refresh: boolean }) => { quotaReads.push(refresh); return { providers: [{ id: "openai", label: "Codex",
-          accounts: [{ label: "Work", rows: [{ label: "5h", value: "78% left", summary: true }] }] }] }; },
+          accounts: [{ label: "Work", rows: [{ label: "5h", value: "78% left", percentRemaining: 78, summary: true }] }] }] }; },
       }; }, message: { list: async () => ({ data: [], cursor: {} }) },
       session: { list: async () => ({ data: [], cursor: {} }) } },
     renderer: { width: 120, height: 100 },
     theme: { hue: { interactive: { 500: color }, accent: { 500: color } },
-      text: { base: color, muted: color, action: { secondary: { base: color } }, feedback: { info: { base: color } } },
+      text: { base: color, muted: color, action: { secondary: { base: color } }, feedback: {
+        info: { base: color }, success: { base: RGBA.fromHex("#78ca9a") }, warning: { base: RGBA.fromHex("#e5b76c") }, error: { base: RGBA.fromHex("#ef7d79") },
+      } },
       background: { base: color, raised: { base: color, high: color } }, border: { base: color } },
     data: { listen(callback: typeof listener) { listener = callback; return () => {}; }, session: {
       get: (id: string) => ({ id, location: { directory }, title: id === "child" ? "Review" : "Root", ...(id === "child" ? { parentID: "root" } : {}) }),
@@ -1113,15 +1182,15 @@ test("V2 TUI scrollable sidebar, history and details preserve native layout and 
       store.pulseExpanded = false; store.bump();
       const rendered = await testRender(() => sidebarContent.render({ sessionID: "root" }), { width, height: 100 });
       renders.push(rendered);
-      await rendered.renderOnce(); await rendered.renderOnce();
-      const collapsed = rendered.captureCharFrame();
+      const collapsed = await rendered.waitForFrame((frame) => frame.includes("5h: ━"));
       assert.match(collapsed, /\+ Token Pulse/); assert.match(collapsed, /66 total/);
       assert.match(collapsed, /cache 39%/); assert.match(collapsed, /time --/); noSpeed(collapsed);
-      assert.match(collapsed, /Quota: Codex · 5h: 78% left/);
+      assert.match(collapsed, /Quota: Codex\s+5h: ━{9}┄{3} 78% left/);
+      assert.ok(rendered.captureSpans().lines.some((line) => line.spans.some((span) => span.text.includes("━") && span.fg.equals(context.theme.text.feedback.success.base))));
       layers[0].commands.find((command: any) => command.id === "oc-tps.quota").run();
       const quotaDialog = await testRender(dialog, { width: 120, height: 100 }); renders.push(quotaDialog);
-      await quotaDialog.renderOnce();
-      assert.match(quotaDialog.captureCharFrame(), /Token Pulse Quota[\s\S]*5h: 78% left/);
+      const panelFrame = await quotaDialog.waitForFrame((frame) => frame.includes("5h: ━"));
+      assert.match(panelFrame, /Token Pulse Quota[\s\S]*5h: ━{9}┄{3} 78% left/);
       assert.deepEqual(quotaReads, [false], "overlapping sidebar and dialog share a single read");
       quotaDialog.mockInput.pressKey("r"); await quotaDialog.renderOnce(); assert.deepEqual(quotaReads, [false, true]);
       quotaDialog.renderer.destroy(); renders.pop(); context.ui.dialog.clear();

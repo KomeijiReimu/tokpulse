@@ -4,7 +4,7 @@ const text = { type: "string" } as const;
 const number = { type: "number" } as const;
 const flag = { type: "boolean" } as const;
 const row = { type: "object", additionalProperties: false, required: ["label", "value"],
-  properties: { label: text, value: text, resetAt: number, summary: flag } };
+  properties: { label: text, value: text, percentRemaining: { type: "number", minimum: 0, maximum: 100 }, resetAt: number, summary: flag } };
 const account = { type: "object", additionalProperties: false, required: ["label", "rows"],
   properties: { label: text, active: flag, panelOnly: flag, error: text, checkedAt: number, stale: flag, rows: { type: "array", items: row } } };
 const provider = { type: "object", additionalProperties: false, required: ["id", "label", "accounts"],

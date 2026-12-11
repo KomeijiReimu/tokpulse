@@ -2,6 +2,8 @@
 export interface QuotaRow {
   label: string;
   value: string;
+  /** Remaining capacity on a 0–100 scale; absent for amounts and status-only rows. */
+  percentRemaining?: number;
   /** Epoch milliseconds. */
   resetAt?: number;
   summary?: boolean;

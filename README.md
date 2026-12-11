@@ -108,9 +108,11 @@ reading when a refresh fails.
 For OpenAI subscription limits, use a Codex browser or device-code login in
 `/connect`. An OpenAI API key and the newer **Sign in with ChatGPT** connection
 do not grant access to the Codex quota endpoint. For **Sign in with ChatGPT**,
-the login status appears only in `/tps-quota`. Each provider keeps its own
-units: a subscription window shows remaining capacity, a balance keeps its
-currency, and a local estimate is labelled as an estimate.
+the login status appears only in `/tps-quota`.
+
+The filled part of each quota bar shows how much remains in that window. Read
+the percentage beside it for the exact figure. Cash balances keep their original
+currency, and local estimates are labelled as estimates.
 
 Token Pulse includes 23 built-in sources, adapted from
 [OpenCode Quota](https://github.com/slkiser/opencode-quota/tree/v6.3.0)

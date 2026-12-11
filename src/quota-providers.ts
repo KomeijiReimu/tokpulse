@@ -60,7 +60,9 @@ function amount(value: RawAmount): string {
 }
 function displayRow(row: RawRow, clean: (s: string) => string): QuotaRow | undefined {
   const parts: string[] = [];
-  if (Number.isFinite(row.percentRemaining)) parts.push(`${Number(row.percentRemaining!.toFixed(2))}% left`);
+  const percent = row.percentRemaining;
+  const percentRemaining = typeof percent === "number" && percent >= 0 && percent <= 100 ? percent : undefined;
+  if (percentRemaining !== undefined) parts.push(`${Number(percentRemaining.toFixed(2))}% left`);
   if (row.used && row.limit) parts.push(`${amount(row.used)} / ${amount(row.limit)}`);
   else {
     if (row.used) parts.push(`${amount(row.used)} used`);
@@ -75,6 +77,7 @@ function displayRow(row: RawRow, clean: (s: string) => string): QuotaRow | undef
   return {
     label: clean(row.label),
     value: clean(parts.join(" · ")),
+    ...(percentRemaining !== undefined ? { percentRemaining } : {}),
     summary: row.prominence === "primary",
     ...(Number.isFinite(time) ? { resetAt: time } : {}),
   };

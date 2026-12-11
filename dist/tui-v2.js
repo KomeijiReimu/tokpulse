@@ -370,6 +370,15 @@ export function createV2TuiBridge(context, defaults = []) {
     get info() {
       return context.theme.text.feedback.info.base;
     },
+    get success() {
+      return context.theme.text.feedback.success.base;
+    },
+    get warning() {
+      return context.theme.text.feedback.warning.base;
+    },
+    get error() {
+      return context.theme.text.feedback.error.base;
+    },
     get background() {
       return context.theme.background.base;
     },

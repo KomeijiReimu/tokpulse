@@ -11,7 +11,7 @@ import type { BindingConfig, BindingValue } from "@opencode-ai/plugin/tui";
 import { Plugin } from "@opencode/plugin/tui";
 import { createV2TuiBridge } from "./tui-v2.js";
 import { createQuotaClient } from "./quota-client.js";
-import type { QuotaProvider } from "./quota-types.js";
+import type { QuotaProvider, QuotaRow } from "./quota-types.js";
 import { tuiReadModel, disconnectTuiReadModel, parentProofPort, RevisionMap, TuiActivitySelection, activitySemanticIdentity, type ParentProofPort, type DisplayTerm } from "./tui-read-model.js";
 import { mergeTotalsSources } from "./source-ledgers.js";
 import { sessionSourcePort, sessionSourceDirectory, sessionSourcePaths, type SourceApi, type TuiSourceState, type TuiSourcePaths } from "./tui-source.js";
@@ -4274,25 +4274,79 @@ export function createDetailsController(api: TuiPluginApi, store: RuntimeStore) 
   };
 }
 
-function compactQuota(provider: QuotaProvider, width: number): string {
+function CompactQuota(props: { provider: QuotaProvider; theme: TuiPluginApi["theme"]; width: number }): JSX.Element {
+  const provider = props.provider;
   const account = provider.accounts.find((item) => item.active) ?? provider.accounts.find((item) => item.rows.length) ?? provider.accounts[0];
   const rows = account?.rows ?? [];
   const summaries = rows.filter((row) => row.summary || (provider.id === "openai" && (row.label === "5h" || row.label === "Weekly")));
-  const fields = [`Quota: ${provider.label}`];
-  if (provider.accounts.length > 1 && account) fields.push(account.label);
-  for (const row of summaries.length ? summaries : rows.slice(0, 1)) fields.push(`${row.label}: ${row.value}`);
-  if (provider.stale || account?.stale) fields.push("Last known");
-  if (provider.error || account?.error) fields.push("Check failed");
-  else if (provider.accounts.some((item) => item !== account && item.stale)) fields.push("Other account stale");
-  else if (provider.accounts.some((item) => item.error)) fields.push("Account unavailable");
-  else if (provider.loading) fields.push("Checking");
-  else if (!rows.length) fields.push("Not reported");
-  return wrapMetricFields(fields, width);
+  const selected = summaries.length ? summaries : rows.slice(0, 1);
+  const heading = [`Quota: ${provider.label}`];
+  if (provider.accounts.length > 1 && account) heading.push(account.label);
+  const notes: string[] = [];
+  if (provider.stale || account?.stale) notes.push("Last known");
+  if (provider.error || account?.error) notes.push("Check failed");
+  else if (provider.accounts.some((item) => item !== account && item.stale)) notes.push("Other account stale");
+  else if (provider.accounts.some((item) => item.error)) notes.push("Account unavailable");
+  else if (provider.loading) notes.push("Checking");
+  else if (!rows.length) notes.push("Not reported");
+  const theme = props.theme.current;
+  if (!selected.some((row) => row.percentRemaining !== undefined)) return <text fg={theme.secondary} wrapMode="word" flexShrink={0}>
+    {wrapMetricFields([...heading, ...selected.map((row) => `${row.label}: ${row.value}`), ...notes], props.width)}
+  </text>;
+  return <>
+    <text fg={theme.secondary} wrapMode="word" flexShrink={0}><b>{wrapMetricFields(heading, props.width)}</b></text>
+    <QuotaReadings theme={props.theme} rows={selected} />
+    {notes.length > 0 && <text fg={provider.error || account?.error ? theme.info : theme.textMuted} wrapMode="word" flexShrink={0}>{wrapMetricFields(notes, props.width)}</text>}
+  </>;
 }
 
 const quotaTime = new Intl.DateTimeFormat("en-US", {
   year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "shortOffset",
 }).format;
+
+/** Measure the actual account column, including when it sits inside a scrolling dialog. */
+function QuotaReadings(props: { theme: TuiPluginApi["theme"]; rows: QuotaRow[]; showResets?: boolean }): JSX.Element {
+  const theme = props.theme.current;
+  // Start in the compact, stacked layout until the first native layout pass.
+  const [width, setWidth] = createSignal(16);
+  const readings = props.rows.map((row) => {
+    // The first display field is the provider's original reading. Only the numeric field drives the bar.
+    const [reading, ...details] = row.percentRemaining !== undefined ? row.value.split(" · ") : [row.value];
+    return { row, reading, details };
+  });
+  const metered = readings.filter(({ row }) => row.percentRemaining !== undefined);
+  // A byte budget is exact for ASCII percentage readings and conservative for wide labels;
+  // OpenTUI wraps the actual text when the shared label column doesn't fit.
+  const labels = Math.max(0, ...metered.map(({ row }) => Buffer.byteLength(row.label) + 1));
+  const values = Math.max(0, ...metered.map(({ reading }) => Buffer.byteLength(reading)));
+  const inline = () => width() >= labels + values + 2 + 6;
+  const room = () => width() - (inline() ? labels + 1 : 0) - values - 1;
+  const cells = () => Math.max(1, Math.min(12, room() >= 3 ? room() : width()));
+  return <box width="100%" flexDirection="column" flexShrink={0} onSizeChange={function () { setWidth(this.width); }}>
+    {readings.map(({ row, reading, details }) => {
+      const percent = row.percentRemaining;
+      const reset = props.showResets && row.resetAt !== undefined && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>{`Resets ${quotaTime(row.resetAt)}`}</text>;
+      if (percent === undefined) return <>
+        <text fg={theme.text} wrapMode="word" flexShrink={0}>{row.label}: <b>{row.value}</b></text>
+        {reset}
+      </>;
+      const color = () => percent <= 10 ? theme.error : percent <= 30 ? theme.warning : theme.success;
+      const filled = () => percent === 0 ? 0 : percent === 100 ? cells() : Math.min(cells() - 1, Math.max(1, Math.round(cells() * percent / 100)));
+      return <>
+        <box width="100%" flexDirection={inline() ? "row" : "column"} flexShrink={0}>
+          <text width={inline() ? labels + 1 : "100%"} fg={theme.text} wrapMode="word" flexShrink={0}>{row.label}:</text>
+          <text fg={theme.text} wrapMode="word" flexShrink={0}>
+            <span style={{ fg: color() }}>{"━".repeat(filled())}</span>
+            <span style={{ fg: theme.textMuted }}>{"┄".repeat(cells() - filled())}</span>
+            {room() >= 3 ? " " : "\n"}<span style={{ fg: color() }}><b>{reading}</b></span>
+          </text>
+        </box>
+        {details.length > 0 && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>{wrapMetricFields(details, width())}</text>}
+        {reset}
+      </>;
+    })}
+  </box>;
+}
 
 /** Both expanded views read the same account/window data; values already carry the provider's units. */
 function QuotaProviderRows(props: { theme: TuiPluginApi["theme"]; provider: QuotaProvider }): JSX.Element {
@@ -4312,10 +4366,7 @@ function QuotaProviderRows(props: { theme: TuiPluginApi["theme"]; provider: Quot
       </text>}
       {account.error && <text fg={theme.info} wrapMode="word" flexShrink={0}>{`Check failed: ${account.error}`}</text>}
       {!account.rows.length && !account.error && !p.loading && !p.error && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>No quota reported</text>}
-      {account.rows.map((row) => <>
-        <text fg={theme.text} wrapMode="word" flexShrink={0}>{row.label}: <b>{row.value}</b></text>
-        {row.resetAt !== undefined && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>{`Resets ${quotaTime(row.resetAt)}`}</text>}
-      </>)}
+      <QuotaReadings theme={props.theme} rows={account.rows} showResets />
     </box>)}
   </box>;
 }
@@ -5079,9 +5130,7 @@ function BottomContent(props: {
         <text fg={props.api.theme.current.textMuted} width="100%" wrapMode="word" flexShrink={0}>
           {metricLabel()}
         </text>
-        {!expanded() && providers().map((provider) => <text fg={props.api.theme.current.secondary} wrapMode="word" flexShrink={0}>
-          {compactQuota(provider, metricWidth())}
-        </text>)}
+        {!expanded() && providers().map((provider) => <CompactQuota theme={props.api.theme} provider={provider} width={metricWidth()} />)}
         {!expanded() && providers().length > 0 && quota?.error() && <text fg={props.api.theme.current.info} wrapMode="word" flexShrink={0}>Quota check failed</text>}
       </box>
       {sourceLabel() && <text fg={props.api.theme.current.textMuted} paddingX={1} width="100%" wrapMode="word" flexShrink={0}>{sourceLabel()}</text>}

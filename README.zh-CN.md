@@ -93,7 +93,9 @@ bun run build
 
 折叠时，已接入供应商的额度显示在 `time` 下方。展开 Token Pulse 后，各账号的余额和重置时间位于子 agent 列表之后。输入 `/tps-quota` 打开 **Token Pulse Quota** 面板，可查看全部读数或手动刷新。侧栏和面板共用查询结果；刷新失败时，已有读数会标出上次成功更新的时间。
 
-要查看 OpenAI 订阅额度，请在 `/connect` 中使用 Codex 浏览器或设备码登录。普通 OpenAI API key 和新版 **Sign in with ChatGPT** 登录无法查询 Codex 额度。使用 **Sign in with ChatGPT** 时，这条提示只在 `/tps-quota` 面板中显示。订阅窗口显示剩余比例，余额保留原币种，本机用量推算的结果标为估算。
+额度条的实心部分表示该窗口的**剩余额度**，旁边显示剩余百分比。只提供余额的来源按原币种显示，本机用量推算的结果标为估算。
+
+要查看 OpenAI 订阅额度，请在 `/connect` 中使用 Codex 浏览器或设备码登录。普通 OpenAI API key 和新版 **Sign in with ChatGPT** 登录无法查询 Codex 额度。使用 **Sign in with ChatGPT** 时，这条提示只在 `/tps-quota` 面板中显示。
 
 Token Pulse 内置 23 个额度来源，适配自 [OpenCode Quota](https://github.com/slkiser/opencode-quota/tree/v6.3.0)（[MIT 许可证](vendor/quota/LICENSE)）。侧栏或额度面板打开时，插件会识别已连接的账号和支持的 API key 环境变量。在插件选项里设置 `"quota": false` 可关闭额度查询；设置 `"quota": {"disabledProviders": ["deepseek"]}` 可跳过指定来源。
 

@@ -126,10 +126,30 @@ test("OpenAI token-sharing login status is panel-only; API-key status is unchang
     const [chatgpt, api] = await source.load(signal);
     assert.equal(chatgpt.panelOnly, true);
     assert.match(chatgpt.rows[0].value, /unavailable for Sign in with ChatGPT/);
+    assert.equal(chatgpt.rows[0].percentRemaining, undefined);
     assert.equal(chatgpt.error, undefined);
     assert.equal(api.panelOnly, undefined);
     assert.match(api.rows[0].value, /unavailable for API key/);
     assert.equal(requests, 0);
+  });
+});
+
+test("Codex windows expose remaining percentages; a credit balance has no meter", async () => {
+  const { ctx } = fixture([["openai", "oauth"]]);
+  const [source] = await discoverQuotaSources(ctx, {});
+  await transport(() => ({
+    rate_limit: {
+      primary_window: { limit_window_seconds: 18000, used_percent: 100 },
+      secondary_window: { limit_window_seconds: 604800, used_percent: 0 },
+    },
+    spend_control: { individual_limit: { remaining_percent: 65 } },
+    credits: { has_credits: true, unlimited: false, balance: "17.25" },
+  }), async () => {
+    const [account] = await source.load(signal);
+    assert.deepEqual(account.rows.map(r => [r.label, r.percentRemaining, r.value]), [
+      ["5h", 0, "0% left"], ["Weekly", 100, "100% left"], ["Monthly", 65, "65% left"],
+      ["Codex credits", undefined, "17.25 credit"],
+    ]);
   });
 });
 

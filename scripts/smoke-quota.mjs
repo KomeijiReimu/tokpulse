@@ -24,5 +24,18 @@ assert.equal(requests, 0, "discovery does not fetch balances");
 const accounts = await sources[0].load(AbortSignal.timeout(5000));
 assert.equal(requests, 1);
 assert.ok(accounts.some(a => a.rows.some(r => r.value.includes("13.24"))), "packed adapter returns the fixture balance");
+assert.ok(accounts.every(a => a.rows.every(r => r.percentRemaining === undefined)), "a cash balance alone has no quota bar");
 assert.ok(!JSON.stringify(accounts).includes(process.env.DEEPSEEK_API_KEY));
-console.log("Packed quota engine: empty discovery, one selected provider, one synthetic balance request.");
+
+const codex = { id: "fixture", type: "credential", method: "oauth", label: "Codex" };
+const [subscription] = await discoverQuotaSources({ options: {}, integration: {
+  list: async () => ({ data: [{ id: "openai", connections: [codex] }] }),
+  connection: { active: async () => codex, resolve: async () => ({ type: "oauth", access: "fixture-access", metadata: {} }) },
+} }, {});
+globalThis.fetch = async () => Response.json({ rate_limit: {
+  primary_window: { limit_window_seconds: 18000, used_percent: 25 },
+  secondary_window: { limit_window_seconds: 604800, used_percent: 100 },
+} });
+const [account] = await subscription.load(AbortSignal.timeout(5000));
+assert.deepEqual(account.rows.map(r => [r.label, r.percentRemaining]), [["5h", 75], ["Weekly", 0]]);
+console.log("Packed quota engine: empty discovery, synthetic balance, and numeric remaining-window values.");

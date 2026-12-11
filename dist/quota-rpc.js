@@ -14,6 +14,11 @@ const row = {
   properties: {
     label: text,
     value: text,
+    percentRemaining: {
+      type: "number",
+      minimum: 0,
+      maximum: 100
+    },
     resetAt: number,
     summary: flag
   }
