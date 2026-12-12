@@ -10,11 +10,13 @@ export function createQuotaClient(ctx: Plugin.Context, { pendingMs = 750, ttl = 
   let visible = 0;
   let disposed = false;
   let request: AbortController | undefined;
+  let queuedRefresh = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let listeners: (() => void)[] = [];
 
   async function read(refresh: boolean) {
-    if (disposed || !visible || request) return;
+    if (disposed || !visible) return;
+    if (request) { queuedRefresh ||= refresh; return; }
     clearTimeout(timer);
     const active = request = new AbortController();
     let delay = ttl;
@@ -33,14 +35,17 @@ export function createQuotaClient(ctx: Plugin.Context, { pendingMs = 750, ttl = 
     } finally {
       if (request === active) {
         request = undefined;
-        if (visible && !disposed) timer = setTimeout(() => void read(false), delay);
+        const followUp = queuedRefresh && !refresh;
+        queuedRefresh = false;
+        if (followUp) void read(true);
+        else if (visible && !disposed) timer = setTimeout(() => void read(false), delay);
       }
     }
   }
 
   function clear() {
     clearTimeout(timer);
-    request?.abort(); request = undefined;
+    request?.abort(); request = undefined; queuedRefresh = false;
     setSnapshot({ providers: [] }); setError(undefined);
   }
   function stop() {

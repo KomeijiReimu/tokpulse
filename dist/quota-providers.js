@@ -183,6 +183,7 @@ async function readAccount(id, label, target, ctx, signal, processEnv) {
       signal.throwIfAborted();
       if (raw?.type !== "oauth") throw Error("Google login unavailable");
       id = (raw.methodID ?? raw.metadata?.methodID) === "antigravity" ? "google-agy" : "google-gemini-cli";
+      if (target.disabledGoogleMethod === id) return [];
     }
     const {
       createEngine
@@ -280,17 +281,25 @@ export async function discoverQuotaSources(ctx, processEnv = process.env) {
       envIdentity,
       cli,
       definition,
-      billing
-    }) => [login?.integrationId, login?.connection.id, login?.connection.method, login?.connection.label, login?.active, env, envIdentity, cli ? randomUUID() : null, definition, billing]);
+      billing,
+      disabledGoogleMethod
+    }) => [login?.integrationId, login?.connection.id, login?.connection.method, login?.connection.label, login?.active, env, envIdentity, cli ? randomUUID() : null, definition, billing, disabledGoogleMethod]);
+    const tasks = targets.map(target => signal => readAccount(id, label, target, ctx, signal, processEnv));
     sources.push({
       id: sourceId,
       label,
+      ...(tasks.length > 1 && {
+        tasks
+      }),
+      ...(targets.some(t => t.disabledGoogleMethod) && {
+        hideWhenEmpty: true
+      }),
       key: createHash("sha256").update(JSON.stringify([sourceId, metadata])).digest("hex"),
       async load(signal) {
         const accounts = [];
-        for (const t of targets) {
+        for (const task of tasks) {
           signal.throwIfAborted();
-          accounts.push(...(await readAccount(id, label, t, ctx, signal, processEnv)));
+          accounts.push(...(await task(signal)));
         }
         return accounts;
       }
@@ -359,10 +368,12 @@ export async function discoverQuotaSources(ctx, processEnv = process.env) {
     });
     add(id, label, targets);
   }
-  if (!disabled.has("google") && !disabled.has("google-agy") && !disabled.has("google-gemini-cli")) {
+  const disabledGoogle = ["google-agy", "google-gemini-cli"].filter(id => disabled.has(id));
+  if (!disabled.has("google") && disabledGoogle.length < 2) {
     const shared = await logins(["google"], "oauth", "google");
     add("google", "Google", shared.map(login => ({
-      login
+      login,
+      disabledGoogleMethod: disabledGoogle[0]
     })));
   }
   if (custom.size && !disabled.has("quota-providers") && processEnv.TOKPULSE_QUOTA_CUSTOM) {

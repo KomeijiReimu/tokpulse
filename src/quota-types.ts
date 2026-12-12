@@ -38,8 +38,12 @@ export interface QuotaSnapshot {
 /** A discovered source. Building this descriptor must not fetch its quota. */
 export interface QuotaSource {
   id: string;
-  /** Opaque non-secret identity of the provider's selected connections. */
+  /** Opaque non-secret identity of the provider's selected connections, in task order. */
   key: string;
   label: string;
+  /** Independent loads for the service's shared worker pool. load() remains the aggregate API. */
+  tasks?: readonly QuotaSource["load"][];
+  /** A shared login may turn out to use only disabled methods after resolution. */
+  hideWhenEmpty?: boolean;
   load(signal: AbortSignal): Promise<QuotaAccount[]>;
 }

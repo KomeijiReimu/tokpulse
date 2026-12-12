@@ -2,8 +2,8 @@ import type { Plugin } from "@opencode/plugin";
 import { QUOTA_TTL, quotaDeadline, quotaRpc } from "./quota-rpc.js";
 import type { QuotaAccount, QuotaProvider, QuotaSnapshot, QuotaSource } from "./quota-types.js";
 
-type Entry = { key: string; view: QuotaProvider };
-type Cycle = { stop: AbortController; ready: Promise<void>; entries: Map<string, Entry>; pending: number; expires: number };
+type Entry = { key: string; view: QuotaProvider; groups: QuotaAccount[][]; remaining: number };
+type Cycle = { stop: AbortController; ready: Promise<void>; entries: Map<string, Entry>; pending: number; expires: number; refreshPending?: boolean };
 
 /** Location-local, demand-driven. A cycle publishes each provider independently. */
 export function createQuotaService(discover: () => Promise<QuotaSource[]>,
@@ -31,52 +31,82 @@ export function createQuotaService(discover: () => Promise<QuotaSource[]>,
       cycle.expires = now() + QUOTA_TTL;
       throw new Error("Quota sources unavailable");
     }
-    for (const { id, key, label } of sources) {
+    const tasks = sources.flatMap(source => {
+      const { id, key, label } = source;
       const old = previous?.get(id);
-      const cached = old?.key === key ? old.view : undefined;
-      cycle.entries.set(id, { key, view: { id, label, accounts: cached?.accounts ?? [], loading: true,
-        ...(cached?.checkedAt !== undefined && { checkedAt: cached.checkedAt, stale: true }) } });
-    }
-    cycle.pending = sources.length;
+      // The source key covers the ordered targets. A target may yield zero or
+      // several accounts, so keep its results separate even after publication.
+      const cached = old?.key === key ? old : undefined;
+      const loads = source.tasks?.length ? source.tasks : [source.load.bind(source)];
+      const groups = cached?.groups.map(group => group.map(account => ({ ...account, stale: true }))) ?? [];
+      const entry: Entry = { key, groups, remaining: loads.length,
+        view: { id, label, accounts: cached?.view.accounts ?? [], loading: true,
+          ...(cached?.view.checkedAt !== undefined && { checkedAt: cached.view.checkedAt, stale: true }) } };
+      cycle.entries.set(id, entry);
+      return loads.map((load, index) => ({ source, entry, load, index }));
+    });
+    cycle.pending = tasks.length;
     cycle.expires = now() + QUOTA_TTL;
     let next = 0;
+    const workerCount = Math.min(concurrency, tasks.length);
+    let workers = workerCount;
     async function worker() {
-      while (!signal.aborted && next < sources.length) {
-        const source = sources[next++];
-        const entry = cycle.entries.get(source.id)!;
+      while (!signal.aborted && next < tasks.length) {
+        // A timed-out call may still occupy this slot. Leave queued work to
+        // other workers unless every slot is held by an uncooperative call.
+        if (live >= concurrency && workers > 1) { workers--; return; }
+        const { source, entry, load, index } = tasks[next++];
+        const prior = entry.groups[index] ?? [];
         try {
           const accounts = await quotaDeadline(signal, timeout, async (request) => {
             // Even an adapter that ignores abort keeps its slot until its actual call ends.
             if (live >= concurrency) throw new Error("Quota provider busy");
             live++;
-            try { return await source.load(request); } finally { live--; }
+            try { return await load(request); } finally { live--; }
           });
           const checkedAt = now();
-          const prior = entry.view.accounts;
-          const normalized: QuotaAccount[] = accounts.map((account, i) => {
+          entry.groups[index] = accounts.map((account, i) => {
             if (!account.error) return { ...account, checkedAt };
             // An error account can carry a safe setup hint without any prior reading.
-            // Match within this already identity-checked provider, never by index.
+            // Match within this already identity-checked target, never by account index.
             if (account.rows.length || accounts.some((other, j) => i !== j && other.label === account.label)) return account;
             const matches = prior.filter(old => old.label === account.label);
             const old = matches.length === 1 ? matches[0] : undefined;
             return old?.rows.length && !old.panelOnly && old.checkedAt !== undefined
               ? { ...account, rows: old.rows, checkedAt: old.checkedAt, stale: true } : account;
           });
-          const allFailed = normalized.length > 0 && normalized.every(account => !!account.error);
-          entry.view = { id: source.id, label: source.label, accounts: normalized };
-          if (!allFailed) entry.view.checkedAt = checkedAt;
-          else for (const account of normalized) if (account.stale && account.checkedAt !== undefined) {
-            entry.view.stale = true;
-            entry.view.checkedAt = Math.max(entry.view.checkedAt ?? account.checkedAt, account.checkedAt);
-          }
         } catch {
-          const { loading, ...view } = entry.view;
-          entry.view = { ...view, error: "Quota unavailable" };
-        } finally { if (--cycle.pending === 0) cycle.expires = now() + QUOTA_TTL; }
+          if (!source.tasks?.length) {
+            const { loading, ...view } = entry.view;
+            entry.view = { ...view, error: "Quota unavailable" };
+            continue;
+          }
+          // No resolved label is safe to use on timeout. Only reuse display
+          // data already sanitized for this exact target, never login hints.
+          const stale = prior.filter(a => a.rows.length && !a.panelOnly && a.checkedAt !== undefined);
+          entry.groups[index] = stale.length
+            ? stale.map(a => ({ ...a, error: "Quota unavailable", stale: true }))
+            : [{ label: source.label, rows: [], error: "Quota unavailable" }];
+        } finally {
+          entry.remaining--;
+          if (--cycle.pending === 0) cycle.expires = now() + QUOTA_TTL;
+        }
+        const accounts = entry.groups.flat();
+        const loading = entry.remaining > 0;
+        if (!loading && source.hideWhenEmpty && !accounts.length) {
+          cycle.entries.delete(source.id);
+          continue;
+        }
+        entry.view = { id: source.id, label: source.label, accounts, ...(loading && { loading }) };
+        if (!accounts.length && !loading) entry.view.checkedAt = now();
+        const fresh = accounts.some(a => !a.error && !a.stale);
+        for (const account of accounts) if (account.checkedAt !== undefined && (fresh ? !account.stale && !account.error : account.stale)) {
+          if (!fresh) entry.view.stale = true;
+          entry.view.checkedAt = Math.max(entry.view.checkedAt ?? account.checkedAt, account.checkedAt);
+        }
       }
     }
-    for (let i = 0; i < Math.min(concurrency, sources.length); i++) void worker();
+    for (let i = 0; i < workerCount; i++) void worker();
   }
 
   function invalidate() { current?.stop.abort(); current = undefined; lastManual = -Infinity; }
@@ -86,8 +116,12 @@ export function createQuotaService(discover: () => Promise<QuotaSource[]>,
     async read(refresh = false): Promise<QuotaSnapshot> {
       if (disposed) throw new Error("Quota service stopped");
       const time = now();
-      if (!current || (!current.pending && ((refresh && time - lastManual >= 5_000) || time >= current.expires))) {
-        if (refresh) lastManual = time;
+      const manual = refresh && time - lastManual >= 5_000;
+      // A simultaneous first read shares discovery. Once providers are running,
+      // remember one refresh for the next poll instead of dropping it until TTL.
+      if (manual && current?.pending && current.entries.size) current.refreshPending = true;
+      if (!current || (!current.pending && (current.refreshPending || manual || time >= current.expires))) {
+        if (manual || current?.refreshPending) lastManual = time;
         const previous = current?.entries;
         const cycle: Cycle = { stop: new AbortController(), ready: Promise.resolve(), entries: new Map(), pending: 1, expires: 0 };
         current = cycle;

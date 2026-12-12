@@ -11,6 +11,7 @@ type Connection = Extract<Parameters<Context["integration"]["connection"]["resol
 type Login = { integrationId: string; engineId?: string; connection: Connection; active?: boolean };
 type Target = {
   login?: Login;
+  disabledGoogleMethod?: string;
   env?: string;
   envIdentity?: string;
   cli?: string;
@@ -219,6 +220,7 @@ async function readAccount(
       signal.throwIfAborted();
       if (raw?.type !== "oauth") throw Error("Google login unavailable");
       id = (raw.methodID ?? raw.metadata?.methodID) === "antigravity" ? "google-agy" : "google-gemini-cli";
+      if (target.disabledGoogleMethod === id) return [];
     }
     const { createEngine } = await import("../vendor/quota/engine.js");
     const provider = createEngine(host).providers.find((p) => p.id === id)!;
@@ -312,7 +314,7 @@ export async function discoverQuotaSources(
     // A private process-keyed digest distinguishes env accounts without emitting a reusable token hash.
     // CLI identity isn't observable without probing: never reuse its prior account's reading.
     for (const t of targets) if (t.env) t.envIdentity = envIdentity(processEnv[t.env]!.trim());
-    const metadata = targets.map(({ login, env, envIdentity, cli, definition, billing }) => [
+    const metadata = targets.map(({ login, env, envIdentity, cli, definition, billing, disabledGoogleMethod }) => [
       login?.integrationId,
       login?.connection.id,
       login?.connection.method,
@@ -323,18 +325,22 @@ export async function discoverQuotaSources(
       cli ? randomUUID() : null,
       definition,
       billing,
+      disabledGoogleMethod,
     ]);
+    const tasks = targets.map((target) => (signal: AbortSignal) => readAccount(id, label, target, ctx, signal, processEnv));
     sources.push({
       id: sourceId,
       label,
+      ...(tasks.length > 1 && { tasks }),
+      ...(targets.some((t) => t.disabledGoogleMethod) && { hideWhenEmpty: true }),
       key: createHash("sha256")
         .update(JSON.stringify([sourceId, metadata]))
         .digest("hex"),
       async load(signal) {
         const accounts: QuotaAccount[] = [];
-        for (const t of targets) {
+        for (const task of tasks) {
           signal.throwIfAborted();
-          accounts.push(...(await readAccount(id, label, t, ctx, signal, processEnv)));
+          accounts.push(...(await task(signal)));
         }
         return accounts;
       },
@@ -395,12 +401,13 @@ export async function discoverQuotaSources(
     if (id === "anthropic" && enabled.has(id) && cli && isAbsolute(cli)) targets.push({ cli });
     add(id, label, targets);
   }
-  if (!disabled.has("google") && !disabled.has("google-agy") && !disabled.has("google-gemini-cli")) {
+  const disabledGoogle = ["google-agy", "google-gemini-cli"].filter((id) => disabled.has(id));
+  if (!disabled.has("google") && disabledGoogle.length < 2) {
     const shared = await logins(["google"], "oauth", "google");
     add(
       "google",
       "Google",
-      shared.map((login) => ({ login })),
+      shared.map((login) => ({ login, disabledGoogleMethod: disabledGoogle[0] })),
     );
   }
   if (custom.size && !disabled.has("quota-providers") && processEnv.TOKPULSE_QUOTA_CUSTOM) {

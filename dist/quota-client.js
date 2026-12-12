@@ -12,10 +12,15 @@ export function createQuotaClient(ctx, {
   let visible = 0;
   let disposed = false;
   let request;
+  let queuedRefresh = false;
   let timer;
   let listeners = [];
   async function read(refresh) {
-    if (disposed || !visible || request) return;
+    if (disposed || !visible) return;
+    if (request) {
+      queuedRefresh ||= refresh;
+      return;
+    }
     clearTimeout(timer);
     const active = request = new AbortController();
     let delay = ttl;
@@ -40,7 +45,9 @@ export function createQuotaClient(ctx, {
     } finally {
       if (request === active) {
         request = undefined;
-        if (visible && !disposed) timer = setTimeout(() => void read(false), delay);
+        const followUp = queuedRefresh && !refresh;
+        queuedRefresh = false;
+        if (followUp) void read(true);else if (visible && !disposed) timer = setTimeout(() => void read(false), delay);
       }
     }
   }
@@ -48,6 +55,7 @@ export function createQuotaClient(ctx, {
     clearTimeout(timer);
     request?.abort();
     request = undefined;
+    queuedRefresh = false;
     setSnapshot({
       providers: []
     });

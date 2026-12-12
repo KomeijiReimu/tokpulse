@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { discoverQuotaSources } from "../src/quota-providers.js";
+import { createQuotaService } from "../src/quota-service.js";
 import { createEngine, type EngineHost } from "../vendor/quota/engine.js";
 
 const signal = new AbortController().signal;
@@ -46,8 +47,8 @@ function fixture(
         },
       },
     },
-  } as unknown as Parameters<typeof discoverQuotaSources>[0];
-  return { ctx, resolved, active };
+  };
+  return { ctx: ctx as unknown as Parameters<typeof discoverQuotaSources>[0], resolved, active, connection: ctx.integration.connection };
 }
 async function transport<T>(respond: (url: URL, init: RequestInit) => unknown, fn: () => Promise<T>) {
   const original = globalThis.fetch;
@@ -114,6 +115,39 @@ test("account set keys reflect metadata alone; concurrent workspaces resolve onl
       assert.deepEqual(b.resolved, ["c1"]);
     },
   );
+});
+
+test("a stuck managed login cannot consume the healthy sibling's quota deadline", async () => {
+  const { ctx, connection, resolved } = fixture([["deepseek", "key", "first"], ["deepseek", "key", "second"]]);
+  const resolveLogin = connection.resolve;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  connection.resolve = async c => {
+    const login = await resolveLogin(c);
+    if (c.id === "c1") await gate;
+    return login;
+  };
+  const service = createQuotaService(() => discoverQuotaSources(ctx, {}), { timeout: 50 });
+  const hosts: string[] = [];
+  await transport(url => {
+    hosts.push(url.hostname);
+    return { balance_infos: [{ currency: "USD", total_balance: "12.34" }] };
+  }, async () => {
+    try {
+      await service.read();
+      await new Promise(resolve => setTimeout(resolve, 80));
+      const [provider] = (await service.read()).providers;
+      assert.deepEqual(resolved, ["c1", "c2"]);
+      assert.ok(!provider.loading && !provider.error);
+      assert.equal(provider.accounts[0].error, "Quota unavailable");
+      assert.equal(provider.accounts[1].label, "second");
+      assert.equal(provider.accounts[1].active, false);
+      assert.equal(provider.accounts[1].rows[0].value, "12.34 USD");
+      release();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(hosts, ["api.deepseek.com"]);
+    } finally { service.dispose(); release(); }
+  });
 });
 
 test("OpenAI token-sharing login status is panel-only; API-key status is unchanged", async () => {
@@ -486,6 +520,42 @@ test("shared Google alias resolves the actual login only once; Claude aliases ne
     assert.deepEqual(resolved, ["c1"]);
   }
 });
+test("shared Google filters each resolved method independently without probing disabled endpoints", async () => {
+  const ids = ["google-agy", "google-gemini-cli"];
+  for (const disabledProviders of [["google"], ids]) {
+    const { ctx, active, resolved } = fixture([["google", "oauth"]], { disabledProviders });
+    assert.deepEqual(await discoverQuotaSources(ctx, {}), []);
+    assert.deepEqual([active, resolved], [[], []]);
+  }
+  for (const disabled of ids) {
+    const options = { disabledProviders: [disabled] };
+    const agy = disabled === "google-agy";
+    const { ctx, connection, resolved } = fixture([["google", "oauth"], ["google", "oauth"]], options);
+    const resolveLogin = connection.resolve;
+    connection.resolve = async c => ({ ...await resolveLogin(c), metadata: { methodID: c.id === "c1" ? "antigravity" : "gemini" } });
+    const [source] = await discoverQuotaSources(ctx, {});
+    assert.deepEqual(resolved, []);
+    const onlyDisabled = fixture([["google", "oauth"]], options, "fixture-secret", { methodID: agy ? "antigravity" : "gemini" });
+    const service = createQuotaService(() => discoverQuotaSources(onlyDisabled.ctx, {}));
+    const hosts: string[] = [];
+    await transport(url => {
+      hosts.push(url.hostname);
+      return { buckets: [{ modelId: "gemini-fixture-pro", window: "WEEKLY", remainingFraction: 0.75 }] };
+    }, async () => {
+      try {
+        const accounts = await source.load(signal);
+        assert.deepEqual(accounts.map(a => a.label), [agy ? "Account 2" : "Account 1"]);
+        assert.deepEqual(resolved, ["c1", "c2"]);
+        await service.read();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.deepEqual((await service.read()).providers, []);
+        assert.deepEqual(onlyDisabled.resolved, ["c1"]);
+        assert.deepEqual(hosts, [agy ? "cloudcode-pa.googleapis.com" : "daily-cloudcode-pa.googleapis.com"]);
+      } finally { service.dispose(); }
+    });
+  }
+});
+
 test("custom managed key routes only to its trusted binding; ignores repo destination and env selector", async () => {
   const definition = {
     id: "acme",

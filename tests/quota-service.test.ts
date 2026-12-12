@@ -86,6 +86,27 @@ test("account failures retain only unambiguous same-identity rows and their orig
   } finally { service.dispose(); }
 });
 
+test("manual refresh during a pending provider is served once on the next visible poll", async () => {
+  let discoveries = 0, release!: () => void;
+  const service = createQuotaService(async () => {
+    const version = String(++discoveries);
+    return [{ id: "p", key: version, label: "P", async load() {
+      if (version === "1") await new Promise<void>(resolve => { release = resolve; });
+      return accounts(version);
+    } }];
+  });
+  try {
+    await service.read();
+    for (let click = 0; click < 10; click++) assert.ok((await service.read(true)).providers[0].loading);
+    release(); await tick();
+    assert.equal(discoveries, 1, "no background refresh without a visible consumer");
+    await service.read(); await tick();
+    assert.equal((await service.read()).providers[0].accounts[0].label, "2");
+    await service.read(true);
+    assert.equal(discoveries, 2);
+  } finally { service.dispose(); }
+});
+
 test("rapid manual refreshes coalesce even after a fast provider has already completed", async () => {
   let count = 0, time = 10;
   const service = createQuotaService(async () => [{ id: "x", label: "X", key: "x", async load() { count++; return accounts("X"); } }], { now: () => time });
@@ -95,6 +116,63 @@ test("rapid manual refreshes coalesce even after a fast provider has already com
     assert.equal(count, 2, "first manual refresh runs; repeated clicks share its data");
     time += 5_000; await service.read(true); await tick(); assert.equal(count, 3);
   } finally { service.dispose(); }
+});
+
+test("account tasks share physical slots with providers, keep order and isolate stale readings across refreshes", async () => {
+  let time = 10, cycle = 0, live = 0, peak = 0;
+  const signals: AbortSignal[] = [];
+  const gates = new Map<string, () => void>();
+  const service = createQuotaService(async () => {
+    const n = ++cycle;
+    const task = (id: string) => async (signal: AbortSignal) => {
+      peak = Math.max(peak, ++live);
+      try {
+        if (n > 1) {
+          if (id === "A") signals.push(signal);
+          await new Promise<void>(resolve => gates.set(`${n}${id}`, resolve));
+        }
+        return [{ label: "same", rows: [{ label: "Left", value: `${n}${id}` }] }];
+      } finally { live--; }
+    };
+    return [
+      { id: "multi", label: "Multi", key: n < 3 ? "one" : "two", tasks: [task("A"), task("B")],
+        load: async () => { throw Error("aggregate should not run"); } },
+      { id: "other", label: "Other", key: "other", load: task("C") },
+      { id: "last", label: "Last", key: "last", load: task("D") },
+    ];
+  }, { timeout: 40, now: () => time });
+  try {
+    await service.read(); await tick();
+    time = 100;
+    await service.read(true);
+    assert.deepEqual([...gates.keys()], ["2A", "2B", "2C"]);
+    gates.get("2B")!(); await tick();
+    const [partial] = (await service.read(true)).providers;
+    assert.equal(cycle, 2);
+    assert.ok(partial.loading);
+    assert.deepEqual(partial.accounts.map(a => [a.rows[0].value, a.checkedAt]), [["1A", 10], ["2B", 100]]);
+    gates.get("2C")!(); gates.get("2D")!();
+    time = 200;
+    await new Promise(resolve => setTimeout(resolve, 65));
+    const [mixed] = (await service.read()).providers;
+    assert.ok(signals[0].aborted && !mixed.loading && !mixed.stale);
+    assert.equal(mixed.checkedAt, 100);
+    assert.ok(mixed.accounts[0].error && mixed.accounts[0].stale);
+    assert.deepEqual(mixed.accounts.map(a => [a.rows[0].value, a.checkedAt]), [["1A", 10], ["2B", 100]]);
+    time += 5000;
+    await service.read(true);
+    assert.equal(live, 3);
+    assert.ok(!gates.has("3C"));
+    gates.get("3B")!(); await tick();
+    gates.get("3C")!(); await tick();
+    gates.get("3D")!(); await tick();
+    await new Promise(resolve => setTimeout(resolve, 65));
+    const [switched] = (await service.read()).providers;
+    assert.ok(signals[1].aborted && !switched.loading);
+    assert.deepEqual(switched.accounts[0].rows, []);
+    assert.equal(switched.accounts[1].rows[0].value, "3B");
+    assert.equal(peak, 3);
+  } finally { service.dispose(); for (const done of gates.values()) done(); }
 });
 
 test("hung sources time out, keep physical slots, and never block reads or disposal", async () => {

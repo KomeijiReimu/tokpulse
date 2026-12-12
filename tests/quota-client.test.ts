@@ -18,11 +18,13 @@ test("shared subscribers coalesce, poll partial results and stop on last release
   const client = createQuotaClient(ctx, { pendingMs: 4, ttl: 1000 });
   try {
     client.refresh(); assert.equal(requests.length, 0);
-    const off = client.watch(), off2 = client.watch(); client.refresh();
+    const off = client.watch(), off2 = client.watch(); client.refresh(); client.refresh();
     assert.equal(requests.length, 1); assert.deepEqual([...listeners.keys()], [...quotaIdentityEvents]);
     requests[0].resolve({ providers: [{ id: "a", label: "A", accounts: [], loading: true }] });
     off(); off(); await sleep(15);
     assert.equal(requests.length, 2);
+    assert.equal(requests[1].refresh, true, "one manual refresh survives the initial RPC");
+    client.refresh();
     requests[1].resolve({ providers: [{ id: "a", label: "A", accounts: [] }] });
     await sleep(15); assert.equal(requests.length, 2); assert.equal(client.snapshot().providers[0].label, "A");
     listeners.get("credential.switched")!(); assert.deepEqual(client.snapshot().providers, []);
