@@ -233,6 +233,71 @@ test("registered RPC reads the disabled engine on demand without a ledger, event
   } finally { await quota!.dispose(); }
 });
 
+for (const fail of [false, true]) test(`switches share one fresh discovery after the old one ${fail ? "fails" : "succeeds"}`, async () => {
+  let identity = "old", release!: () => void;
+  const discoveries: string[] = [], loads: string[] = [];
+  const service = createQuotaService(async () => {
+    const key = identity;
+    discoveries.push(key);
+    if (key === "old") {
+      await new Promise<void>(resolve => { release = resolve; });
+      if (fail) throw new Error("old discovery failed");
+    }
+    return [{ id: "x", label: key, key, async load() { loads.push(key); return accounts(key); } }];
+  }, { now: () => 100 });
+  try {
+    for (const next of ["intermediate", "current"]) {
+      const stale = assert.rejects(service.read(true), /Quota sources unavailable/);
+      identity = next;
+      service.invalidate();
+      await stale;
+    }
+    const fresh = Promise.all([service.read(true), service.read(), service.read(true)]);
+    assert.deepEqual(discoveries, ["old"]);
+    release();
+    for (const snapshot of await fresh) assert.equal(snapshot.providers[0].label, "current");
+    await tick();
+    assert.equal((await service.read()).providers[0].accounts[0].label, "current");
+    assert.deepEqual(discoveries, ["old", "current"]);
+    assert.deepEqual(loads, ["current"]);
+  } finally { service.dispose(); release(); }
+});
+
+test("disposal cancels a waiting discovery even if the old host call later finishes", async () => {
+  let attempts = 0, release!: () => void;
+  const service = createQuotaService(async () => {
+    if (++attempts === 1) await new Promise<void>(resolve => { release = resolve; });
+    return [];
+  });
+  const old = assert.rejects(service.read(), /Quota sources unavailable/);
+  service.invalidate();
+  const waiting = assert.rejects(service.read(true), /Quota sources unavailable/);
+  service.dispose();
+  await Promise.all([old, waiting]);
+  release(); await tick();
+  assert.equal(attempts, 1);
+});
+
+test("a slot wait timeout is not cached as a failed discovery and never retries in the background", async () => {
+  let attempts = 0, release!: () => void;
+  const service = createQuotaService(async () => {
+    if (++attempts === 1) await new Promise<void>(resolve => { release = resolve; });
+    throw new Error("discovery failed");
+  }, { now: () => 100, timeout: 8 });
+  try {
+    const old = assert.rejects(service.read(), /Quota sources unavailable/);
+    service.invalidate();
+    await old;
+    await assert.rejects(service.read(true), /Quota sources unavailable/);
+    release(); await tick();
+    assert.equal(attempts, 1);
+    await assert.rejects(service.read(), /Quota sources unavailable/);
+    assert.equal(attempts, 2);
+    await assert.rejects(service.read(), /Quota sources unavailable/);
+    assert.equal(attempts, 2, "a real discovery failure remains cached");
+  } finally { service.dispose(); release(); }
+});
+
 test("unresponsive discovery has a finite wait and cannot accumulate host calls", async () => {
   let started = 0;
   const service = createQuotaService(() => { started++; return new Promise(() => {}); }, { timeout: 8 });

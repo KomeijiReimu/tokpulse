@@ -3,7 +3,8 @@ import { QUOTA_TTL, quotaDeadline, quotaRpc } from "./quota-rpc.js";
 import type { QuotaAccount, QuotaProvider, QuotaSnapshot, QuotaSource } from "./quota-types.js";
 
 type Entry = { key: string; view: QuotaProvider; groups: QuotaAccount[][]; remaining: number };
-type Cycle = { stop: AbortController; ready: Promise<void>; entries: Map<string, Entry>; pending: number; expires: number; refreshPending?: boolean };
+type Cycle = { stop: AbortController; ready: Promise<void>; entries: Map<string, Entry>; pending: number; expires: number;
+  refreshPending?: boolean; wakeDiscovery?: () => void };
 
 /** Location-local, demand-driven. A cycle publishes each provider independently. */
 export function createQuotaService(discover: () => Promise<QuotaSource[]>,
@@ -19,16 +20,27 @@ export function createQuotaService(discover: () => Promise<QuotaSource[]>,
     const { signal } = cycle.stop;
     let sources: QuotaSource[];
     try {
-      sources = await quotaDeadline(signal, timeout, async () => {
-        // The host doesn't cancel discovery. Never reuse an old identity's result
-        // or accumulate waiting callers behind a timed-out host operation.
-        if (discovering) throw new Error("Quota discovery busy");
+      sources = await quotaDeadline(signal, timeout, async request => {
+        // The host doesn't cancel discovery. Keep one waiter on the current
+        // cycle, never a chain of callbacks on a potentially hung host call.
+        if (discovering) {
+          await new Promise<void>(resolve => { cycle.wakeDiscovery = resolve; });
+          request.throwIfAborted();
+          cycle.wakeDiscovery = undefined;
+        }
         discovering = true;
-        try { return await discover(); } finally { discovering = false; }
+        try { return await discover(); } finally {
+          discovering = false;
+          current?.wakeDiscovery?.();
+        }
       });
       signal.throwIfAborted();
     } catch {
-      cycle.expires = now() + QUOTA_TTL;
+      // Unblock an aborted wait without caching local contention as a failure.
+      if (cycle.wakeDiscovery) {
+        cycle.wakeDiscovery();
+        cycle.wakeDiscovery = undefined;
+      } else cycle.expires = now() + QUOTA_TTL;
       throw new Error("Quota sources unavailable");
     }
     const tasks = sources.flatMap(source => {
