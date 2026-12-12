@@ -27,10 +27,11 @@ export function isV2ControlEvent(type: unknown): boolean {
  * and tool id. UsageUpdated is cumulative and must NOT become another call.
  */
 export function createV2EventAdapter() {
-  const starts = new Map<string, RecordValue>();
+  const starts = new Map<string, Map<string, RecordValue>>();
   type Work = { sessionID: string; executionID: string; workID: string; source: "step" | "tool";
     stepID?: string; start?: number; end?: number; scope: CompactScopeEvidence; model?: RecordValue; agent?: string; pureReady?: boolean };
-  type Execution = { id: string; sessionID: string; complete: boolean; terminal?: number; works: Set<string>; unready: number; startedAt?: number; sourceSequence?: number; pureEmitted?: boolean; observing?: boolean };
+  type Execution = { id: string; sessionID: string; complete: boolean; terminal?: number; works: Set<string>; unready: number;
+    toolsByStep?: Map<string, string[]>; startedAt?: number; sourceSequence?: number; pureEmitted?: boolean; observing?: boolean };
   const current = new Map<string, Execution>();
   const executions = new Map<string, Execution>();
   const bySession = new Map<string, Execution[]>();
@@ -38,6 +39,8 @@ export function createV2EventAdapter() {
   const stepIDs = new Map<string, string>();
   const transitions = new Set<string>(); // compact durable identity, not response objects
   let proofWorkChecks = 0;
+  let stepToolChecks = 0;
+  let invalidationHistoryChecks = 0;
   const updateWork = (execution: Execution, key: string, work: Work) => {
     const wasReady = works.get(key)?.pureReady === true;
     const ready = work.start !== undefined && work.end !== undefined
@@ -57,16 +60,24 @@ export function createV2EventAdapter() {
   const invalidate = (sessionID?: string) => {
     // A closed execution can still await a late boundary/proof. A transport
     // gap must invalidate that unfinished certificate, not only current work.
-    for (const execution of executions.values()) if ((!sessionID || execution.sessionID === sessionID) && !execution.pureEmitted) execution.complete = false;
-    for (const [id, execution] of current) if (!sessionID || id === sessionID) {
+    for (const execution of sessionID ? bySession.get(sessionID) ?? [] : executions.values()) {
+      invalidationHistoryChecks++;
+      if (!execution.pureEmitted) execution.complete = false;
+    }
+    // Partial executions are current but have no execution.started history.
+    for (const id of sessionID ? [sessionID] : current.keys()) {
+      const execution = current.get(id);
+      if (!execution) continue;
       execution.complete = false; execution.observing = false; current.delete(id);
     }
-    for (const [id, info] of starts) if (!sessionID || info.sessionID === sessionID) starts.delete(id);
+    if (sessionID) starts.delete(sessionID); else starts.clear();
   };
   return {
     invalidate,
     clear: () => { invalidate(); works.clear(); stepIDs.clear(); executions.clear(); bySession.clear(); transitions.clear(); },
-    retainedState: () => ({ activeResponses: starts.size, compactWork: works.size, compactExecutions: executions.size, durableIdentities: transitions.size, proofWorkChecks }),
+    retainedState: () => ({ activeResponses: Array.from(starts.values()).reduce((sum, active) => sum + active.size, 0),
+      compactWork: works.size, compactExecutions: executions.size, durableIdentities: transitions.size,
+      proofWorkChecks, stepToolChecks, invalidationHistoryChecks }),
     events(raw: unknown): RecordValue[] {
       const event = object(raw);
       if (!event || !isV2ControlEvent(event.type)) return [];
@@ -149,7 +160,11 @@ export function createV2EventAdapter() {
           transitions.add(event.id);
           const execution = boundaryExecution(); execution.terminal = event.created;
           if (current.get(sessionID) === execution) current.delete(sessionID);
-          for (const key of execution.works) starts.delete(key);
+          const active = starts.get(sessionID);
+          if (active) {
+            for (const key of execution.works) active.delete(key);
+            if (!active.size) starts.delete(sessionID);
+          }
           const type = event.type.endsWith("succeeded") ? "session.completed" : event.type.endsWith("failed") ? "session.error" : "session.aborted";
           return [{ ...emit(type, { sessionID }), executionID: execution.id }, ...pure(execution)];
         }
@@ -172,10 +187,13 @@ export function createV2EventAdapter() {
             if (candidate.startedAt !== undefined && candidate.startedAt <= data.started) { startedExecution = candidate; break; }
           }
           const execution = startedExecution ?? boundaryExecution();
-          const known = works.get(stepKey(execution.id));
           const key = stepKey(execution.id);
-          starts.delete(key);
-          if (known?.end === undefined && execution.terminal === undefined) starts.set(key, info);
+          const known = works.get(key);
+          if (known?.end === undefined && execution.terminal === undefined) {
+            const active = starts.get(sessionID) ?? new Map<string, RecordValue>();
+            active.set(key, info);
+            starts.set(sessionID, active);
+          }
           const work: Work = { ...known, sessionID, executionID: execution.id,
             workID: messageID, source: "step", start: data.started ?? event.created, scope: localScope(info), model: info.model, agent: info.agent };
           updateWork(execution, key, work); stepIDs.set(stepIdentity, key);
@@ -189,9 +207,9 @@ export function createV2EventAdapter() {
               timestamp: work.start, executionID: execution.id });
           }
           if (work.end !== undefined) proofs.push(workFact(work, "end"));
-          for (const key of execution.works) {
+          for (const key of execution.toolsByStep?.get(messageID) ?? []) {
+            stepToolChecks++;
             const tool = works.get(key)!;
-            if (tool.source !== "tool" || tool.stepID !== messageID) continue;
             tool.scope = work.scope;
             updateWork(execution, key, tool);
             if (tool.start !== undefined) proofs.push(workFact(tool, "start"));
@@ -209,8 +227,9 @@ export function createV2EventAdapter() {
           const known = knownStep();
           const execution = known ? executions.get(known.executionID)! : boundaryExecution();
           const key = stepKey(execution.id);
-          const start = starts.get(key) ?? (known ? { agent: known.agent, model: known.model, time: { created: known.start } } : undefined);
-          starts.delete(key);
+          const active = starts.get(sessionID);
+          const start = active?.get(key) ?? (known ? { agent: known.agent, model: known.model, time: { created: known.start } } : undefined);
+          if (active?.delete(key) && !active.size) starts.delete(sessionID);
           const failed = event.type === "session.step.failed";
           let work = known;
           if (!work) {
@@ -243,8 +262,16 @@ export function createV2EventAdapter() {
           const execution = step ? executions.get(step.executionID)! : boundaryExecution();
           const key = JSON.stringify(["tool", sessionID, execution.id, step?.workID ?? messageID ?? null, data.id]);
           let tool = works.get(key);
-          if (!tool) tool = { sessionID, executionID: execution.id, workID: data.id, source: "tool", stepID: step?.workID ?? messageID,
-            scope: step?.scope ?? localScope({ role: "assistant" }) };
+          if (!tool) {
+            tool = { sessionID, executionID: execution.id, workID: data.id, source: "tool", stepID: step?.workID ?? messageID,
+              scope: step?.scope ?? localScope({ role: "assistant" }) };
+            // Either boundary may arrive first. Index only the first sighting, even on replay.
+            if (typeof tool.stepID === "string") {
+              const index = execution.toolsByStep ??= new Map<string, string[]>();
+              const keys = index.get(tool.stepID);
+              if (keys) keys.push(key); else index.set(tool.stepID, [key]);
+            }
+          }
           const phase = event.type === "session.tool.called" ? "start" : "end";
           tool[phase] = event.created;
           updateWork(execution, key, tool);

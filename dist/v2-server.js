@@ -28,6 +28,8 @@ export function createV2EventAdapter() {
   const stepIDs = new Map();
   const transitions = new Set(); // compact durable identity, not response objects
   let proofWorkChecks = 0;
+  let stepToolChecks = 0;
+  let invalidationHistoryChecks = 0;
   const updateWork = (execution, key, work) => {
     const wasReady = works.get(key)?.pureReady === true;
     const ready = work.start !== undefined && work.end !== undefined && ["magic-message", "magic-session"].includes(work.scope.sourceScope);
@@ -49,13 +51,19 @@ export function createV2EventAdapter() {
   const invalidate = sessionID => {
     // A closed execution can still await a late boundary/proof. A transport
     // gap must invalidate that unfinished certificate, not only current work.
-    for (const execution of executions.values()) if ((!sessionID || execution.sessionID === sessionID) && !execution.pureEmitted) execution.complete = false;
-    for (const [id, execution] of current) if (!sessionID || id === sessionID) {
+    for (const execution of sessionID ? bySession.get(sessionID) ?? [] : executions.values()) {
+      invalidationHistoryChecks++;
+      if (!execution.pureEmitted) execution.complete = false;
+    }
+    // Partial executions are current but have no execution.started history.
+    for (const id of sessionID ? [sessionID] : current.keys()) {
+      const execution = current.get(id);
+      if (!execution) continue;
       execution.complete = false;
       execution.observing = false;
       current.delete(id);
     }
-    for (const [id, info] of starts) if (!sessionID || info.sessionID === sessionID) starts.delete(id);
+    if (sessionID) starts.delete(sessionID);else starts.clear();
   };
   return {
     invalidate,
@@ -68,11 +76,13 @@ export function createV2EventAdapter() {
       transitions.clear();
     },
     retainedState: () => ({
-      activeResponses: starts.size,
+      activeResponses: Array.from(starts.values()).reduce((sum, active) => sum + active.size, 0),
       compactWork: works.size,
       compactExecutions: executions.size,
       durableIdentities: transitions.size,
-      proofWorkChecks
+      proofWorkChecks,
+      stepToolChecks,
+      invalidationHistoryChecks
     }),
     events(raw) {
       const event = object(raw);
@@ -222,7 +232,11 @@ export function createV2EventAdapter() {
             const execution = boundaryExecution();
             execution.terminal = event.created;
             if (current.get(sessionID) === execution) current.delete(sessionID);
-            for (const key of execution.works) starts.delete(key);
+            const active = starts.get(sessionID);
+            if (active) {
+              for (const key of execution.works) active.delete(key);
+              if (!active.size) starts.delete(sessionID);
+            }
             const type = event.type.endsWith("succeeded") ? "session.completed" : event.type.endsWith("failed") ? "session.error" : "session.aborted";
             return [{
               ...emit(type, {
@@ -269,10 +283,13 @@ export function createV2EventAdapter() {
               }
             }
             const execution = startedExecution ?? boundaryExecution();
-            const known = works.get(stepKey(execution.id));
             const key = stepKey(execution.id);
-            starts.delete(key);
-            if (known?.end === undefined && execution.terminal === undefined) starts.set(key, info);
+            const known = works.get(key);
+            if (known?.end === undefined && execution.terminal === undefined) {
+              const active = starts.get(sessionID) ?? new Map();
+              active.set(key, info);
+              starts.set(sessionID, active);
+            }
             const work = {
               ...known,
               sessionID,
@@ -304,9 +321,9 @@ export function createV2EventAdapter() {
               });
             }
             if (work.end !== undefined) proofs.push(workFact(work, "end"));
-            for (const key of execution.works) {
+            for (const key of execution.toolsByStep?.get(messageID) ?? []) {
+              stepToolChecks++;
               const tool = works.get(key);
-              if (tool.source !== "tool" || tool.stepID !== messageID) continue;
               tool.scope = work.scope;
               updateWork(execution, key, tool);
               if (tool.start !== undefined) proofs.push(workFact(tool, "start"));
@@ -334,14 +351,15 @@ export function createV2EventAdapter() {
             const known = knownStep();
             const execution = known ? executions.get(known.executionID) : boundaryExecution();
             const key = stepKey(execution.id);
-            const start = starts.get(key) ?? (known ? {
+            const active = starts.get(sessionID);
+            const start = active?.get(key) ?? (known ? {
               agent: known.agent,
               model: known.model,
               time: {
                 created: known.start
               }
             } : undefined);
-            starts.delete(key);
+            if (active?.delete(key) && !active.size) starts.delete(sessionID);
             const failed = event.type === "session.step.failed";
             let work = known;
             if (!work) {
@@ -405,16 +423,24 @@ export function createV2EventAdapter() {
             const execution = step ? executions.get(step.executionID) : boundaryExecution();
             const key = JSON.stringify(["tool", sessionID, execution.id, step?.workID ?? messageID ?? null, data.id]);
             let tool = works.get(key);
-            if (!tool) tool = {
-              sessionID,
-              executionID: execution.id,
-              workID: data.id,
-              source: "tool",
-              stepID: step?.workID ?? messageID,
-              scope: step?.scope ?? localScope({
-                role: "assistant"
-              })
-            };
+            if (!tool) {
+              tool = {
+                sessionID,
+                executionID: execution.id,
+                workID: data.id,
+                source: "tool",
+                stepID: step?.workID ?? messageID,
+                scope: step?.scope ?? localScope({
+                  role: "assistant"
+                })
+              };
+              // Either boundary may arrive first. Index only the first sighting, even on replay.
+              if (typeof tool.stepID === "string") {
+                const index = execution.toolsByStep ??= new Map();
+                const keys = index.get(tool.stepID);
+                if (keys) keys.push(key);else index.set(tool.stepID, [key]);
+              }
+            }
             const phase = event.type === "session.tool.called" ? "start" : "end";
             tool[phase] = event.created;
             updateWork(execution, key, tool);

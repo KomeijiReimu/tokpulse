@@ -287,6 +287,70 @@ test("tool call identity is isolated by session, execution and step", () => {
   }
 });
 
+test("late step starts revisit only their tools, once per identity, even after terminal and replay", () => {
+  const adapter = createV2EventAdapter();
+  const emit = (type: string, seq: number, assistantMessageID = "", id = "same") => adapter.events({
+    id: `tools_${seq}`, type: `session.${type}`, created: seq, durable: { seq },
+    data: { sessionID: "s", assistantMessageID, id, model, agent: "historian", started: seq },
+  });
+  const count = 128;
+  emit("execution.started", 0);
+  for (let i = 0; i < count; i++) {
+    const step = `step_${i}`;
+    emit("tool.success", i * 5 + 3, step);
+    emit("tool.called", i * 5 + 2, step);
+    emit("tool.success", i * 5 + 3, step);
+    emit("step.ended", i * 5 + 4, step);
+  }
+  emit("execution.succeeded", count * 5);
+  emit("execution.started", count * 5 + 1);
+  emit("step.started", count * 5 + 2, "step_0");
+  emit("tool.called", count * 5 + 3, "step_0", "fresh");
+  for (let i = 0; i < count; i++) {
+    const facts = emit("step.started", i * 5 + 1, `step_${i}`).map(event => event.properties.fact).filter(Boolean);
+    const tools = facts.filter(fact => fact.source === "tool");
+    assert.deepEqual(tools.map(fact => [fact.stepID, fact.phase, fact.measurementScope.sourceScope]),
+      [[`step_${i}`, "start", "magic-message"], [`step_${i}`, "end", "magic-message"]]);
+    assert.equal(facts.some(fact => fact.kind === "execution-scope"), i === count - 1);
+  }
+  assert.equal(adapter.retainedState().stepToolChecks, count);
+  const replay = emit("step.started", 1, "step_0");
+  assert.equal(replay.filter(event => event.properties.fact?.source === "tool").length, 2);
+  assert.equal(replay.some(event => event.properties.fact?.kind === "execution-scope"), false);
+  adapter.clear();
+  emit("execution.started", 0);
+  assert.equal(emit("step.started", 1, "step_0").some(event => event.properties.fact?.source === "tool"), false);
+});
+
+test("scoped invalidation only visits that session's history and also retires partial starts", () => {
+  const adapter = createV2EventAdapter();
+  const emit = (sessionID: string, type: string, seq: number) => adapter.events({
+    id: `${sessionID}_${seq}`, type: `session.${type}`, created: seq, durable: { seq },
+    data: { sessionID, assistantMessageID: `step_${seq < 4 ? 1 : 2}`, model, agent: "historian", started: seq },
+  });
+  for (const sid of ["a", "b", "c", ...Array.from({ length: 64 }, (_, i) => `other_${i}`)]) {
+    emit(sid, "execution.started", 0);
+    emit(sid, "step.ended", 2);
+    emit(sid, "execution.succeeded", 3);
+  }
+  emit("a", "execution.started", 4);
+  emit("a", "step.started", 5);
+  emit("partial", "step.started", 1);
+  adapter.invalidate("a");
+  assert.equal(adapter.retainedState().invalidationHistoryChecks, 2);
+  assert.equal(adapter.retainedState().activeResponses, 1);
+  const lateProof = (sid: string) => emit(sid, "step.started", 1).some(event => event.properties.fact?.kind === "execution-scope");
+  assert.equal(lateProof("a"), false);
+  assert.equal(lateProof("b"), true);
+  adapter.invalidate("partial");
+  assert.equal(adapter.retainedState().invalidationHistoryChecks, 2);
+  assert.equal(adapter.retainedState().activeResponses, 0);
+  assert.equal(emit("partial", "step.started", 5)[0].properties.executionID, "partial:partial_5");
+  adapter.invalidate();
+  assert.equal(adapter.retainedState().activeResponses, 0);
+  assert.equal(lateProof("c"), false);
+});
+
 test("failed and interrupted executions retire unfinished starts but retain late usage metadata", () => {
   const adapter = createV2EventAdapter(); let seq = 0;
   const emit = (type: string, data: any) => adapter.events({ id: `retire_${++seq}`, type, data, created: seq, durable: { seq } });
