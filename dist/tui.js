@@ -2894,11 +2894,14 @@ function formatTime(timestamp) {
 function padRight(value, width) {
   return value.length >= width ? value.slice(0, width) : value.padEnd(width, " ");
 }
-function padLeft(value, width) {
-  return value.length >= width ? value.slice(-width) : value.padStart(width, " ");
-}
-export function formatHistoryRow(record) {
-  return [padRight(formatTime(record.time.completed ?? record.time.start), 8), padRight(shortTail(record.sessionID, 11), 11), padRight(truncateMiddle(record.model, 14), 14), padLeft(`${formatFullNumber(record.tokens.output)}/${formatFullNumber(record.tokens.reasoning)}`, 9), padLeft(formatCost(record.cost), 9)].join(" ");
+export function formatHistoryRow(record, width = Number.POSITIVE_INFINITY) {
+  const identity = [padRight(formatTime(record.time.completed ?? record.time.start), 8), padRight(shortTail(record.sessionID, 11), 11), padRight(truncateMiddle(record.model, 14), 14)].join(" ");
+  const counts = `${formatFullNumber(record.tokens.output)}/${formatFullNumber(record.tokens.reasoning)}`;
+  const cost = formatCost(record.cost);
+  const line = `${identity} ${counts.padStart(9)} ${cost.padStart(9)}`;
+  if (Buffer.byteLength(line) <= width) return line;
+  // Native word wrapping can break at a thousands separator. Move whole values instead.
+  return `${identity.trimEnd()}\n${counts}${counts.length + cost.length + 1 <= width ? " " : "\n"}${cost}`;
 }
 function summaryLines(label, tokens, cost, responseCount) {
   return [label, `  Total tokens (input + generated + cache) ${formatFullNumber(totalTokens(tokens))}`, `  Uncached input ${formatFullNumber(tokens.input)}  Cache read (reused) ${formatFullNumber(tokens.cacheRead)}`, `  Cache hit rate ${formatCacheHitRate(cacheHitRate(tokens))}`, `  Cache write ${formatFullNumber(tokens.cacheWrite)}  Visible output ${formatFullNumber(tokens.output)}`, `  Reasoning ${formatFullNumber(tokens.reasoning)}  Generated (output + reasoning) ${formatFullNumber(generatedTokens(tokens))}`, `  Model calls ${formatFullNumber(responseCount)}  Estimated cost ${formatCost(cost)}`];
@@ -3967,6 +3970,17 @@ export function TokenPulseQuota(props) {
     _$setProp(_el$86, "flexShrink", 0);
     _$setProp(_el$86, "wrapMode", "word");
     _$insertNode(_el$87, _$createTextNode(`Token Pulse Quota`));
+    _$insert(_el$85, (() => {
+      var _c$13 = _$memo(() => !!client.error());
+      return () => _c$13() && (() => {
+        var _el$95 = _$createElement("text");
+        _$setProp(_el$95, "wrapMode", "word");
+        _$setProp(_el$95, "flexShrink", 0);
+        _$insert(_el$95, () => `Quota check failed: ${client.error()}`);
+        _$effect(_$p => _$setProp(_el$95, "fg", theme.info, _$p));
+        return _el$95;
+      })();
+    })(), _el$89);
     _$use(scroll => {
       onMount(() => scroll.focus());
     }, _el$89);
@@ -3991,17 +4005,6 @@ export function TokenPulseQuota(props) {
       key.stopPropagation();
       client.refresh();
     });
-    _$insert(_el$89, (() => {
-      var _c$13 = _$memo(() => !!client.error());
-      return () => _c$13() && (() => {
-        var _el$95 = _$createElement("text");
-        _$setProp(_el$95, "wrapMode", "word");
-        _$setProp(_el$95, "flexShrink", 0);
-        _$insert(_el$95, () => `Quota check failed: ${client.error()}`);
-        _$effect(_$p => _$setProp(_el$95, "fg", theme.info, _$p));
-        return _el$95;
-      })();
-    })(), null);
     _$insert(_el$89, (() => {
       var _c$14 = _$memo(() => !!(!providers().length && !client.error()));
       return () => _c$14() && (() => {
@@ -4609,6 +4612,9 @@ function SummaryBlock(props) {
     _$setProp(_el$103, "paddingX", 1);
     _$setProp(_el$103, "flexShrink", 0);
     _$setProp(_el$103, "flexDirection", "column");
+    _$setProp(_el$103, "onSizeChange", function () {
+      props.onHeight(this.height);
+    });
     _$insertNode(_el$104, _$createTextNode(`totals`));
     _$setProp(_el$104, "flexShrink", 0);
     _$insert(_el$103, () => lines().map(line => (() => {
@@ -4641,81 +4647,130 @@ function HistoryView(props) {
     props.store.revision();
     return sourcePartAvailable(props.store, "history") ? "No completed responses yet" : sourceStatusLabel(props.store) ?? "History unavailable";
   });
-  return (() => {
+  const [pageHeight, setPageHeight] = createSignal(props.api.renderer.height);
+  const [summaryHeight, setSummaryHeight] = createSignal(0);
+  const [rowWidth, setRowWidth] = createSignal(0);
+  // Keep the totals pinned only if the two-line title, column labels and at
+  // least three lines of records fit after the totals have wrapped.
+  const scrollSummary = createMemo(() => pageHeight() < summaryHeight() + 2 + 1 + 3);
+  const overview = () => [_$createComponent(SummaryBlock, {
+    get theme() {
+      return props.api.theme;
+    },
+    get store() {
+      return props.store;
+    },
+    get sessionID() {
+      return props.sessionID;
+    },
+    onHeight: setSummaryHeight
+  }), (() => {
     var _el$107 = _$createElement("box"),
-      _el$108 = _$createElement("box"),
-      _el$109 = _$createElement("text"),
-      _el$111 = _$createElement("scrollbox");
+      _el$108 = _$createElement("text");
     _$insertNode(_el$107, _el$108);
-    _$insertNode(_el$107, _el$111);
-    _$setProp(_el$107, "flexDirection", "column");
-    _$setProp(_el$107, "flexGrow", 1);
-    _$insert(_el$107, _$createComponent(Header, {
-      get theme() {
-        return props.api.theme;
-      },
-      get sessionID() {
-        return props.sessionID;
-      }
-    }), _el$108);
-    _$insert(_el$107, _$createComponent(SummaryBlock, {
-      get theme() {
-        return props.api.theme;
-      },
-      get store() {
-        return props.store;
-      },
-      get sessionID() {
-        return props.sessionID;
-      }
-    }), _el$108);
-    _$insertNode(_el$108, _el$109);
-    _$setProp(_el$108, "height", 1);
-    _$setProp(_el$108, "flexShrink", 0);
-    _$setProp(_el$108, "paddingX", 1);
-    _$insertNode(_el$109, _$createTextNode(`TIME SESSION MODEL OUT/REAS COST`));
-    _$setProp(_el$109, "truncate", true);
-    _$setProp(_el$109, "wrapMode", "none");
-    _$setProp(_el$111, "flexGrow", 1);
-    _$setProp(_el$111, "minHeight", 0);
-    _$setProp(_el$111, "flexDirection", "column");
-    _$setProp(_el$111, "paddingX", 1);
-    _$setProp(_el$111, "stickyScroll", true);
-    _$setProp(_el$111, "stickyStart", "top");
-    _$insert(_el$111, (() => {
-      var _c$15 = _$memo(() => rows().length === 0);
-      return () => _c$15() ? (() => {
-        var _el$112 = _$createElement("text");
-        _$setProp(_el$112, "wrapMode", "word");
-        _$insert(_el$112, emptyLabel);
-        _$effect(_$p => _$setProp(_el$112, "fg", props.api.theme.current.textMuted, _$p));
-        return _el$112;
-      })() : rows().map(record => (() => {
-        var _el$113 = _$createElement("text");
-        _$setProp(_el$113, "truncate", true);
-        _$setProp(_el$113, "wrapMode", "none");
-        _$insert(_el$113, () => formatHistoryRow(record));
-        _$effect(_$p => _$setProp(_el$113, "fg", props.api.theme.current.text, _$p));
-        return _el$113;
-      })());
-    })());
+    _$setProp(_el$107, "height", 1);
+    _$setProp(_el$107, "flexShrink", 0);
+    _$setProp(_el$107, "paddingX", 1);
+    _$insertNode(_el$108, _$createTextNode(`TIME SESSION MODEL OUT/REAS COST`));
+    _$setProp(_el$108, "truncate", true);
+    _$setProp(_el$108, "wrapMode", "none");
     _$effect(_p$ => {
-      var _v$44 = props.api.theme.current.background,
-        _v$45 = props.api.theme.current.backgroundElement,
-        _v$46 = props.api.theme.current.textMuted,
-        _v$47 = props.api.theme.current.background;
+      var _v$44 = props.api.theme.current.backgroundElement,
+        _v$45 = props.api.theme.current.textMuted;
       _v$44 !== _p$.e && (_p$.e = _$setProp(_el$107, "backgroundColor", _v$44, _p$.e));
-      _v$45 !== _p$.t && (_p$.t = _$setProp(_el$108, "backgroundColor", _v$45, _p$.t));
-      _v$46 !== _p$.a && (_p$.a = _$setProp(_el$109, "fg", _v$46, _p$.a));
-      _v$47 !== _p$.o && (_p$.o = _$setProp(_el$111, "backgroundColor", _v$47, _p$.o));
+      _v$45 !== _p$.t && (_p$.t = _$setProp(_el$108, "fg", _v$45, _p$.t));
       return _p$;
     }, {
       e: undefined,
-      t: undefined,
-      a: undefined,
-      o: undefined
+      t: undefined
     });
     return _el$107;
+  })()];
+  return (() => {
+    var _el$110 = _$createElement("box"),
+      _el$111 = _$createElement("scrollbox"),
+      _el$112 = _$createElement("box");
+    _$insertNode(_el$110, _el$111);
+    _$setProp(_el$110, "flexDirection", "column");
+    _$setProp(_el$110, "flexGrow", 1);
+    _$setProp(_el$110, "flexShrink", 1);
+    _$setProp(_el$110, "minHeight", 0);
+    _$setProp(_el$110, "onSizeChange", function () {
+      setPageHeight(this.height);
+    });
+    _$insert(_el$110, _$createComponent(Header, {
+      get theme() {
+        return props.api.theme;
+      },
+      get sessionID() {
+        return props.sessionID;
+      }
+    }), _el$111);
+    _$insert(_el$110, (() => {
+      var _c$15 = _$memo(() => !!!scrollSummary());
+      return () => _c$15() && overview();
+    })(), _el$111);
+    _$insertNode(_el$111, _el$112);
+    _$use(scroll => {
+      onMount(() => scroll.focus());
+    }, _el$111);
+    _$setProp(_el$111, "flexGrow", 1);
+    _$setProp(_el$111, "flexShrink", 1);
+    _$setProp(_el$111, "minHeight", 0);
+    _$setProp(_el$111, "flexDirection", "column");
+    _$setProp(_el$111, "focusable", true);
+    _$setProp(_el$111, "scrollY", true);
+    _$setProp(_el$111, "scrollX", false);
+    _$setProp(_el$111, "viewportOptions", {
+      minHeight: 0,
+      overflow: "hidden"
+    });
+    _$setProp(_el$111, "contentOptions", {
+      flexDirection: "column",
+      flexShrink: 0
+    });
+    _$setProp(_el$111, "stickyScroll", true);
+    _$setProp(_el$111, "stickyStart", "top");
+    _$insert(_el$111, (() => {
+      var _c$16 = _$memo(() => !!scrollSummary());
+      return () => _c$16() && overview();
+    })(), _el$112);
+    _$setProp(_el$112, "width", "100%");
+    _$setProp(_el$112, "paddingX", 1);
+    _$setProp(_el$112, "flexDirection", "column");
+    _$setProp(_el$112, "flexShrink", 0);
+    _$setProp(_el$112, "onSizeChange", function () {
+      setRowWidth(Math.max(1, this.width - 2));
+    });
+    _$insert(_el$112, (() => {
+      var _c$17 = _$memo(() => rows().length === 0);
+      return () => _c$17() ? (() => {
+        var _el$113 = _$createElement("text");
+        _$setProp(_el$113, "flexShrink", 0);
+        _$setProp(_el$113, "wrapMode", "word");
+        _$insert(_el$113, emptyLabel);
+        _$effect(_$p => _$setProp(_el$113, "fg", props.api.theme.current.textMuted, _$p));
+        return _el$113;
+      })() : rows().map(record => (() => {
+        var _el$114 = _$createElement("text");
+        _$setProp(_el$114, "flexShrink", 0);
+        _$setProp(_el$114, "wrapMode", "word");
+        _$insert(_el$114, () => formatHistoryRow(record, rowWidth()));
+        _$effect(_$p => _$setProp(_el$114, "fg", props.api.theme.current.text, _$p));
+        return _el$114;
+      })());
+    })());
+    _$effect(_p$ => {
+      var _v$46 = props.api.theme.current.background,
+        _v$47 = props.api.theme.current.background;
+      _v$46 !== _p$.e && (_p$.e = _$setProp(_el$110, "backgroundColor", _v$46, _p$.e));
+      _v$47 !== _p$.t && (_p$.t = _$setProp(_el$111, "backgroundColor", _v$47, _p$.t));
+      return _p$;
+    }, {
+      e: undefined,
+      t: undefined
+    });
+    return _el$110;
   })();
 }
 export function rememberVisibleSession(store, sessionID) {
@@ -4755,6 +4810,10 @@ function BottomContent(props) {
       accounts
     }] : [];
   }));
+  // Transport failures clear the snapshot before reporting the error. Remember
+  // only whether this sidebar had a source, never a previous account or value.
+  const hadQuota = createMemo(seen => seen || providers().some(p => p.accounts.length > 0 || !!p.error), false);
+  const quotaError = () => hadQuota() ? quota?.error() : undefined;
   const view = createMemo(() => {
     props.store.revision();
     return {
@@ -4813,56 +4872,56 @@ function BottomContent(props) {
     togglePulse(props.store);
   };
   return (() => {
-    var _el$114 = _$createElement("box");
-    _$setProp(_el$114, "flexDirection", "column");
-    _$setProp(_el$114, "width", "100%");
-    _$setProp(_el$114, "paddingTop", 1);
-    _$setProp(_el$114, "paddingX", 1);
-    _$setProp(_el$114, "overflow", "hidden");
-    _$setProp(_el$114, "flexShrink", 0);
-    _$insert(_el$114, (() => {
-      var _c$16 = _$memo(() => !!visible());
-      return () => _c$16() && [(() => {
-        var _el$115 = _$createElement("box"),
-          _el$116 = _$createElement("text");
-        _$insertNode(_el$115, _el$116);
-        _$setProp(_el$115, "focusable", true);
-        _$setProp(_el$115, "width", "100%");
-        _$setProp(_el$115, "height", 1);
-        _$setProp(_el$115, "paddingX", 1);
-        _$setProp(_el$115, "onMouseDown", onPulseMouseDown);
-        _$setProp(_el$116, "truncate", true);
-        _$setProp(_el$116, "wrapMode", "none");
-        _$insert(_el$116, () => expanded() ? "- Token Pulse" : "+ Token Pulse");
+    var _el$115 = _$createElement("box");
+    _$setProp(_el$115, "flexDirection", "column");
+    _$setProp(_el$115, "width", "100%");
+    _$setProp(_el$115, "paddingTop", 1);
+    _$setProp(_el$115, "paddingX", 1);
+    _$setProp(_el$115, "overflow", "hidden");
+    _$setProp(_el$115, "flexShrink", 0);
+    _$insert(_el$115, (() => {
+      var _c$18 = _$memo(() => !!visible());
+      return () => _c$18() && [(() => {
+        var _el$116 = _$createElement("box"),
+          _el$117 = _$createElement("text");
+        _$insertNode(_el$116, _el$117);
+        _$setProp(_el$116, "focusable", true);
+        _$setProp(_el$116, "width", "100%");
+        _$setProp(_el$116, "height", 1);
+        _$setProp(_el$116, "paddingX", 1);
+        _$setProp(_el$116, "onMouseDown", onPulseMouseDown);
+        _$setProp(_el$117, "truncate", true);
+        _$setProp(_el$117, "wrapMode", "none");
+        _$insert(_el$117, () => expanded() ? "- Token Pulse" : "+ Token Pulse");
         _$effect(_p$ => {
           var _v$48 = props.api.theme.current.backgroundElement,
             _v$49 = props.api.theme.current.primary;
-          _v$48 !== _p$.e && (_p$.e = _$setProp(_el$115, "backgroundColor", _v$48, _p$.e));
-          _v$49 !== _p$.t && (_p$.t = _$setProp(_el$116, "fg", _v$49, _p$.t));
+          _v$48 !== _p$.e && (_p$.e = _$setProp(_el$116, "backgroundColor", _v$48, _p$.e));
+          _v$49 !== _p$.t && (_p$.t = _$setProp(_el$117, "fg", _v$49, _p$.t));
           return _p$;
         }, {
           e: undefined,
           t: undefined
         });
-        return _el$115;
+        return _el$116;
       })(), (() => {
-        var _el$117 = _$createElement("box"),
-          _el$118 = _$createElement("text");
-        _$insertNode(_el$117, _el$118);
-        _$setProp(_el$117, "flexDirection", "column");
-        _$setProp(_el$117, "width", "100%");
-        _$setProp(_el$117, "paddingX", 1);
-        _$setProp(_el$117, "flexShrink", 0);
-        _$setProp(_el$117, "onSizeChange", function () {
+        var _el$118 = _$createElement("box"),
+          _el$119 = _$createElement("text");
+        _$insertNode(_el$118, _el$119);
+        _$setProp(_el$118, "flexDirection", "column");
+        _$setProp(_el$118, "width", "100%");
+        _$setProp(_el$118, "paddingX", 1);
+        _$setProp(_el$118, "flexShrink", 0);
+        _$setProp(_el$118, "onSizeChange", function () {
           setMetricWidth(Math.max(1, this.width - 2));
         });
-        _$setProp(_el$118, "width", "100%");
-        _$setProp(_el$118, "wrapMode", "word");
-        _$setProp(_el$118, "flexShrink", 0);
-        _$insert(_el$118, metricLabel);
-        _$insert(_el$117, (() => {
-          var _c$17 = _$memo(() => !!!expanded());
-          return () => _c$17() && providers().map(provider => _$createComponent(CompactQuota, {
+        _$setProp(_el$119, "width", "100%");
+        _$setProp(_el$119, "wrapMode", "word");
+        _$setProp(_el$119, "flexShrink", 0);
+        _$insert(_el$119, metricLabel);
+        _$insert(_el$118, (() => {
+          var _c$19 = _$memo(() => !!!expanded());
+          return () => _c$19() && providers().map(provider => _$createComponent(CompactQuota, {
             get theme() {
               return props.api.theme;
             },
@@ -4872,46 +4931,46 @@ function BottomContent(props) {
             }
           }));
         })(), null);
-        _$insert(_el$117, (() => {
-          var _c$18 = _$memo(() => !!(!expanded() && providers().length > 0 && quota?.error()));
-          return () => _c$18() && (() => {
-            var _el$119 = _$createElement("text");
-            _$insertNode(_el$119, _$createTextNode(`Quota check failed`));
-            _$setProp(_el$119, "wrapMode", "word");
-            _$setProp(_el$119, "flexShrink", 0);
-            _$effect(_$p => _$setProp(_el$119, "fg", props.api.theme.current.info, _$p));
-            return _el$119;
+        _$insert(_el$118, (() => {
+          var _c$20 = _$memo(() => !!(!expanded() && quotaError()));
+          return () => _c$20() && (() => {
+            var _el$120 = _$createElement("text");
+            _$insertNode(_el$120, _$createTextNode(`Quota check failed`));
+            _$setProp(_el$120, "wrapMode", "word");
+            _$setProp(_el$120, "flexShrink", 0);
+            _$effect(_$p => _$setProp(_el$120, "fg", props.api.theme.current.info, _$p));
+            return _el$120;
           })();
         })(), null);
-        _$effect(_$p => _$setProp(_el$118, "fg", props.api.theme.current.textMuted, _$p));
-        return _el$117;
+        _$effect(_$p => _$setProp(_el$119, "fg", props.api.theme.current.textMuted, _$p));
+        return _el$118;
       })(), _$memo(() => _$memo(() => !!sourceLabel())() && (() => {
-        var _el$121 = _$createElement("text");
-        _$setProp(_el$121, "paddingX", 1);
-        _$setProp(_el$121, "width", "100%");
-        _$setProp(_el$121, "wrapMode", "word");
-        _$setProp(_el$121, "flexShrink", 0);
-        _$insert(_el$121, sourceLabel);
-        _$effect(_$p => _$setProp(_el$121, "fg", props.api.theme.current.textMuted, _$p));
-        return _el$121;
-      })()), _$memo(() => _$memo(() => !!expanded())() && (!sessionID() ? (() => {
         var _el$122 = _$createElement("text");
-        _$insertNode(_el$122, _$createTextNode(`No active session`));
-        _$setProp(_el$122, "paddingTop", 1);
-        _$setProp(_el$122, "truncate", true);
-        _$setProp(_el$122, "wrapMode", "none");
+        _$setProp(_el$122, "paddingX", 1);
+        _$setProp(_el$122, "width", "100%");
+        _$setProp(_el$122, "wrapMode", "word");
+        _$setProp(_el$122, "flexShrink", 0);
+        _$insert(_el$122, sourceLabel);
         _$effect(_$p => _$setProp(_el$122, "fg", props.api.theme.current.textMuted, _$p));
         return _el$122;
+      })()), _$memo(() => _$memo(() => !!expanded())() && (!sessionID() ? (() => {
+        var _el$123 = _$createElement("text");
+        _$insertNode(_el$123, _$createTextNode(`No active session`));
+        _$setProp(_el$123, "paddingTop", 1);
+        _$setProp(_el$123, "truncate", true);
+        _$setProp(_el$123, "wrapMode", "none");
+        _$effect(_$p => _$setProp(_el$123, "fg", props.api.theme.current.textMuted, _$p));
+        return _el$123;
       })() : [(() => {
-        var _el$124 = _$createElement("text"),
-          _el$125 = _$createTextNode(`session `);
-        _$insertNode(_el$124, _el$125);
-        _$setProp(_el$124, "paddingTop", 1);
-        _$setProp(_el$124, "wrapMode", "word");
-        _$setProp(_el$124, "flexShrink", 0);
-        _$insert(_el$124, sessionID, null);
-        _$effect(_$p => _$setProp(_el$124, "fg", props.api.theme.current.secondary, _$p));
-        return _el$124;
+        var _el$125 = _$createElement("text"),
+          _el$126 = _$createTextNode(`session `);
+        _$insertNode(_el$125, _el$126);
+        _$setProp(_el$125, "paddingTop", 1);
+        _$setProp(_el$125, "wrapMode", "word");
+        _$setProp(_el$125, "flexShrink", 0);
+        _$insert(_el$125, sessionID, null);
+        _$effect(_$p => _$setProp(_el$125, "fg", props.api.theme.current.secondary, _$p));
+        return _el$125;
       })(), _$memo(() => sections().map((section, index) => _$createComponent(PulseSection, {
         get theme() {
           return props.api.theme;
@@ -4921,24 +4980,24 @@ function BottomContent(props) {
           return usageIsKnown(props.store, section, sessionID());
         }
       }))), _$memo(() => _$memo(() => !!(usageKnown() && !view().aggregate && !totalsHaveUsage(view().totals?.including)))() && (() => {
-        var _el$129 = _$createElement("text");
-        _$insertNode(_el$129, _$createTextNode(`No completed responses yet`));
-        _$setProp(_el$129, "paddingTop", 1);
-        _$setProp(_el$129, "truncate", true);
-        _$setProp(_el$129, "wrapMode", "none");
-        _$effect(_$p => _$setProp(_el$129, "fg", props.api.theme.current.textMuted, _$p));
-        return _el$129;
+        var _el$130 = _$createElement("text");
+        _$insertNode(_el$130, _$createTextNode(`No completed responses yet`));
+        _$setProp(_el$130, "paddingTop", 1);
+        _$setProp(_el$130, "truncate", true);
+        _$setProp(_el$130, "wrapMode", "none");
+        _$effect(_$p => _$setProp(_el$130, "fg", props.api.theme.current.textMuted, _$p));
+        return _el$130;
       })()), (() => {
-        var _el$126 = _$createElement("box"),
-          _el$127 = _$createElement("text");
-        _$insertNode(_el$126, _el$127);
-        _$setProp(_el$126, "flexDirection", "column");
-        _$setProp(_el$126, "width", "100%");
-        _$setProp(_el$126, "paddingTop", 1);
-        _$insertNode(_el$127, _$createTextNode(`SESSION RUN`));
-        _$setProp(_el$127, "truncate", true);
-        _$setProp(_el$127, "wrapMode", "none");
-        _$insert(_el$126, _$createComponent(PulseMetricGrid, {
+        var _el$127 = _$createElement("box"),
+          _el$128 = _$createElement("text");
+        _$insertNode(_el$127, _el$128);
+        _$setProp(_el$127, "flexDirection", "column");
+        _$setProp(_el$127, "width", "100%");
+        _$setProp(_el$127, "paddingTop", 1);
+        _$insertNode(_el$128, _$createTextNode(`SESSION RUN`));
+        _$setProp(_el$128, "truncate", true);
+        _$setProp(_el$128, "wrapMode", "none");
+        _$insert(_el$127, _$createComponent(PulseMetricGrid, {
           get theme() {
             return props.api.theme;
           },
@@ -4949,8 +5008,8 @@ function BottomContent(props) {
             }]];
           }
         }), null);
-        _$effect(_$p => _$setProp(_el$127, "fg", props.api.theme.current.accent, _$p));
-        return _el$126;
+        _$effect(_$p => _$setProp(_el$128, "fg", props.api.theme.current.accent, _$p));
+        return _el$127;
       })(), _$memo(() => _$memo(() => rows().length > 0)() && _$createComponent(ChildAgentRows, {
         get theme() {
           return props.api.theme;
@@ -4958,39 +5017,39 @@ function BottomContent(props) {
         get rows() {
           return rows();
         }
-      }))])), _$memo(() => _$memo(() => !!(expanded() && providers().length > 0))() && (() => {
-        var _el$131 = _$createElement("box"),
-          _el$132 = _$createElement("text");
-        _$insertNode(_el$131, _el$132);
-        _$setProp(_el$131, "flexDirection", "column");
-        _$setProp(_el$131, "width", "100%");
-        _$setProp(_el$131, "paddingTop", 1);
-        _$setProp(_el$131, "flexShrink", 0);
-        _$insertNode(_el$132, _$createTextNode(`QUOTA`));
-        _$setProp(_el$132, "wrapMode", "word");
+      }))])), _$memo(() => _$memo(() => !!(expanded() && (providers().length > 0 || quotaError())))() && (() => {
+        var _el$132 = _$createElement("box"),
+          _el$133 = _$createElement("text");
+        _$insertNode(_el$132, _el$133);
+        _$setProp(_el$132, "flexDirection", "column");
+        _$setProp(_el$132, "width", "100%");
+        _$setProp(_el$132, "paddingTop", 1);
         _$setProp(_el$132, "flexShrink", 0);
-        _$insert(_el$131, (() => {
-          var _c$19 = _$memo(() => !!quota?.error());
-          return () => _c$19() && (() => {
-            var _el$134 = _$createElement("text");
-            _$setProp(_el$134, "wrapMode", "word");
-            _$setProp(_el$134, "flexShrink", 0);
-            _$insert(_el$134, () => `Quota check failed: ${quota.error()}`);
-            _$effect(_$p => _$setProp(_el$134, "fg", props.api.theme.current.info, _$p));
-            return _el$134;
+        _$insertNode(_el$133, _$createTextNode(`QUOTA`));
+        _$setProp(_el$133, "wrapMode", "word");
+        _$setProp(_el$133, "flexShrink", 0);
+        _$insert(_el$132, (() => {
+          var _c$21 = _$memo(() => !!quotaError());
+          return () => _c$21() && (() => {
+            var _el$135 = _$createElement("text");
+            _$setProp(_el$135, "wrapMode", "word");
+            _$setProp(_el$135, "flexShrink", 0);
+            _$insert(_el$135, () => `Quota check failed: ${quotaError()}`);
+            _$effect(_$p => _$setProp(_el$135, "fg", props.api.theme.current.info, _$p));
+            return _el$135;
           })();
         })(), null);
-        _$insert(_el$131, () => providers().map(provider => _$createComponent(QuotaProviderRows, {
+        _$insert(_el$132, () => providers().map(provider => _$createComponent(QuotaProviderRows, {
           get theme() {
             return props.api.theme;
           },
           provider: provider
         })), null);
-        _$effect(_$p => _$setProp(_el$132, "fg", props.api.theme.current.accent, _$p));
-        return _el$131;
+        _$effect(_$p => _$setProp(_el$133, "fg", props.api.theme.current.accent, _$p));
+        return _el$132;
       })())];
     })());
-    return _el$114;
+    return _el$115;
   })();
 }
 export function createTuiSlotPlugin(api, store, options, selectSession) {

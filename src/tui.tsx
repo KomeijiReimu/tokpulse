@@ -3827,18 +3827,18 @@ function padRight(value: string, width: number): string {
   return value.length >= width ? value.slice(0, width) : value.padEnd(width, " ");
 }
 
-function padLeft(value: string, width: number): string {
-  return value.length >= width ? value.slice(-width) : value.padStart(width, " ");
-}
-
-export function formatHistoryRow(record: HistoryRecord): string {
-  return [
+export function formatHistoryRow(record: HistoryRecord, width = Number.POSITIVE_INFINITY): string {
+  const identity = [
     padRight(formatTime(record.time.completed ?? record.time.start), 8),
     padRight(shortTail(record.sessionID, 11), 11),
     padRight(truncateMiddle(record.model, 14), 14),
-    padLeft(`${formatFullNumber(record.tokens.output)}/${formatFullNumber(record.tokens.reasoning)}`, 9),
-    padLeft(formatCost(record.cost), 9),
   ].join(" ");
+  const counts = `${formatFullNumber(record.tokens.output)}/${formatFullNumber(record.tokens.reasoning)}`;
+  const cost = formatCost(record.cost);
+  const line = `${identity} ${counts.padStart(9)} ${cost.padStart(9)}`;
+  if (Buffer.byteLength(line) <= width) return line;
+  // Native word wrapping can break at a thousands separator. Move whole values instead.
+  return `${identity.trimEnd()}\n${counts}${counts.length + cost.length + 1 <= width ? " " : "\n"}${cost}`;
 }
 
 function summaryLines(
@@ -4389,6 +4389,7 @@ export function TokenPulseQuota(props: { api: TuiPluginApi; client: QuotaClient 
   const theme = api.theme.current;
   return <box flexDirection="column" width="100%" paddingX={1} height={Math.max(1, height() - Math.ceil(height() / 4) - 2)} overflow="hidden">
     <text fg={theme.primary} flexShrink={0} wrapMode="word"><b>Token Pulse Quota</b></text>
+    {client.error() && <text fg={theme.info} wrapMode="word" flexShrink={0}>{`Quota check failed: ${client.error()}`}</text>}
     <scrollbox flexGrow={1} flexShrink={1} minHeight={0} focusable scrollY scrollX={false}
       viewportOptions={{ minHeight: 0, overflow: "hidden" }} contentOptions={{ flexDirection: "column", flexShrink: 0, gap: 1 }}
       ref={(scroll) => { onMount(() => scroll.focus()); }}
@@ -4396,7 +4397,6 @@ export function TokenPulseQuota(props: { api: TuiPluginApi; client: QuotaClient 
         if (key.name !== "r" || key.ctrl || key.meta || key.shift || key.super || key.hyper) return;
         key.preventDefault(); key.stopPropagation(); client.refresh();
       }}>
-      {client.error() && <text fg={theme.info} wrapMode="word" flexShrink={0}>{`Quota check failed: ${client.error()}`}</text>}
       {!providers().length && !client.error() && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>No quota sources to show.</text>}
       {providers().map((provider) => <QuotaProviderRows theme={api.theme} provider={provider} />)}
     </scrollbox>
@@ -4940,6 +4940,7 @@ function SummaryBlock(props: {
   theme: TuiPluginApi["theme"];
   store: RuntimeStore;
   sessionID?: string;
+  onHeight: (height: number) => void;
 }): JSX.Element {
   const lines = createMemo(() => {
     props.store.revision();
@@ -4966,7 +4967,8 @@ function SummaryBlock(props: {
     ];
   });
   return (
-    <box paddingX={1} flexShrink={0} flexDirection="column" backgroundColor={props.theme.current.background}>
+    <box paddingX={1} flexShrink={0} flexDirection="column" backgroundColor={props.theme.current.background}
+      onSizeChange={function () { props.onHeight(this.height); }}>
       <text flexShrink={0} fg={props.theme.current.secondary}>totals</text>
       {lines().map((line) => (
         <text flexShrink={0} fg={props.theme.current.text} wrapMode="word">{line}</text>
@@ -4990,31 +4992,49 @@ function HistoryView(props: {
     return sourcePartAvailable(props.store, "history") ? "No completed responses yet"
       : sourceStatusLabel(props.store) ?? "History unavailable";
   });
+  const [pageHeight, setPageHeight] = createSignal(props.api.renderer.height);
+  const [summaryHeight, setSummaryHeight] = createSignal(0);
+  const [rowWidth, setRowWidth] = createSignal(0);
+  // Keep the totals pinned only if the two-line title, column labels and at
+  // least three lines of records fit after the totals have wrapped.
+  const scrollSummary = createMemo(() => pageHeight() < summaryHeight() + 2 + 1 + 3);
+  const overview = () => <>
+    <SummaryBlock theme={props.api.theme} store={props.store} sessionID={props.sessionID} onHeight={setSummaryHeight} />
+    <box height={1} flexShrink={0} paddingX={1} backgroundColor={props.api.theme.current.backgroundElement}>
+      <text fg={props.api.theme.current.textMuted} truncate wrapMode="none">
+        TIME     SESSION      MODEL            OUT/REAS     COST
+      </text>
+    </box>
+  </>;
   return (
-    <box flexDirection="column" flexGrow={1} backgroundColor={props.api.theme.current.background}>
+    <box flexDirection="column" flexGrow={1} flexShrink={1} minHeight={0} backgroundColor={props.api.theme.current.background}
+      onSizeChange={function () { setPageHeight(this.height); }}>
       <Header theme={props.api.theme} sessionID={props.sessionID} />
-      <SummaryBlock theme={props.api.theme} store={props.store} sessionID={props.sessionID} />
-      <box height={1} flexShrink={0} paddingX={1} backgroundColor={props.api.theme.current.backgroundElement}>
-        <text fg={props.api.theme.current.textMuted} truncate wrapMode="none">
-          TIME     SESSION      MODEL            OUT/REAS     COST
-        </text>
-      </box>
+      {!scrollSummary() && overview()}
       <scrollbox
         flexGrow={1}
+        flexShrink={1}
         minHeight={0}
         flexDirection="column"
-        paddingX={1}
+        focusable scrollY scrollX={false}
+        viewportOptions={{ minHeight: 0, overflow: "hidden" }}
+        contentOptions={{ flexDirection: "column", flexShrink: 0 }}
+        ref={(scroll) => { onMount(() => scroll.focus()); }}
         stickyScroll
         stickyStart="top"
         backgroundColor={props.api.theme.current.background}
       >
-        {rows().length === 0 ? (
-          <text fg={props.api.theme.current.textMuted} wrapMode="word">{emptyLabel()}</text>
-        ) : rows().map((record) => (
-          <text fg={props.api.theme.current.text} truncate wrapMode="none">
-            {formatHistoryRow(record)}
-          </text>
-        ))}
+        {scrollSummary() && overview()}
+        <box width="100%" paddingX={1} flexDirection="column" flexShrink={0}
+          onSizeChange={function () { setRowWidth(Math.max(1, this.width - 2)); }}>
+          {rows().length === 0 ? (
+            <text flexShrink={0} fg={props.api.theme.current.textMuted} wrapMode="word">{emptyLabel()}</text>
+          ) : rows().map((record) => (
+            <text flexShrink={0} fg={props.api.theme.current.text} wrapMode="word">
+              {formatHistoryRow(record, rowWidth())}
+            </text>
+          ))}
+        </box>
       </scrollbox>
     </box>
   );
@@ -5057,6 +5077,10 @@ function BottomContent(props: {
     if (accounts.length === provider.accounts.length) return [provider]; // Includes a first check with no known accounts yet.
     return accounts.length || provider.error ? [{ ...provider, accounts }] : [];
   }));
+  // Transport failures clear the snapshot before reporting the error. Remember
+  // only whether this sidebar had a source, never a previous account or value.
+  const hadQuota = createMemo((seen: boolean) => seen || providers().some((p) => p.accounts.length > 0 || !!p.error), false);
+  const quotaError = () => hadQuota() ? quota?.error() : undefined;
   const view = createMemo((): AggregateView => {
     props.store.revision();
     return {
@@ -5136,7 +5160,7 @@ function BottomContent(props: {
           {metricLabel()}
         </text>
         {!expanded() && providers().map((provider) => <CompactQuota theme={props.api.theme} provider={provider} width={metricWidth()} />)}
-        {!expanded() && providers().length > 0 && quota?.error() && <text fg={props.api.theme.current.info} wrapMode="word" flexShrink={0}>Quota check failed</text>}
+        {!expanded() && quotaError() && <text fg={props.api.theme.current.info} wrapMode="word" flexShrink={0}>Quota check failed</text>}
       </box>
       {sourceLabel() && <text fg={props.api.theme.current.textMuted} paddingX={1} width="100%" wrapMode="word" flexShrink={0}>{sourceLabel()}</text>}
       {expanded() && (!sessionID() ? (
@@ -5166,9 +5190,9 @@ function BottomContent(props: {
           {rows().length > 0 && <ChildAgentRows theme={props.api.theme} rows={rows()} />}
         </>
       ))}
-      {expanded() && providers().length > 0 && <box flexDirection="column" width="100%" paddingTop={1} flexShrink={0}>
+      {expanded() && (providers().length > 0 || quotaError()) && <box flexDirection="column" width="100%" paddingTop={1} flexShrink={0}>
         <text fg={props.api.theme.current.accent} wrapMode="word" flexShrink={0}>QUOTA</text>
-        {quota?.error() && <text fg={props.api.theme.current.info} wrapMode="word" flexShrink={0}>{`Quota check failed: ${quota.error()}`}</text>}
+        {quotaError() && <text fg={props.api.theme.current.info} wrapMode="word" flexShrink={0}>{`Quota check failed: ${quotaError()}`}</text>}
         {providers().map((provider) => <QuotaProviderRows theme={props.api.theme} provider={provider} />)}
       </box>}
       </>}

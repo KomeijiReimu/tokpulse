@@ -747,6 +747,43 @@ test("panel-only quota accounts stay in the panel without hiding real sidebar re
   }
 });
 
+test("sidebar quota failures survive a cleared snapshot only after a visible account was discovered", async () => {
+  const ui = await uiPromise!;
+  const api = host(40, 80);
+  const store = readyStore(ui);
+  const [snapshot, publish] = createSignal<QuotaSnapshot>({ providers: [] });
+  const [error, setError] = createSignal<string>();
+  store.quota = { snapshot, error, watch: () => () => {}, refresh() {}, dispose() {} };
+  const sidebar = ui.createTuiSlotPlugin(api, store, ui.resolveOptions({})).slots!.sidebar_content!;
+  const rendered = await testRender(() => sidebar({ theme: api.theme }, { session_id: "root" }), { width: 40, height: 80 });
+  const frame = async () => {
+    await rendered.renderOnce(); await rendered.renderOnce();
+    return rendered.captureCharFrame().replace(/\s+/g, " ");
+  };
+  try {
+    setError("Quota service unavailable");
+    assert.doesNotMatch(await frame(), /quota/i, "a cold failure is not evidence that the user enabled quota");
+    setError(undefined);
+    publish({ providers: [{ id: "example", label: "Usage", loading: true, accounts: [] }] });
+    publish({ providers: [{ id: "example", label: "Usage", accounts: [{ label: "Login", rows: [], panelOnly: true }] }] });
+    publish({ providers: [] }); setError("Quota service unavailable");
+    ui.togglePulse(store);
+    assert.doesNotMatch(await frame(), /quota/i, "loading and panel-only accounts do not opt in the sidebar");
+    setError(undefined);
+    publish({ providers: [{ id: "example", label: "Usage", accounts: [{ label: "Work", rows: [{ label: "Balance", value: "12 USD" }] }] }] });
+    assert.match(await frame(), /Balance: 12 USD/);
+    // The client drops unverified identities before reporting a transport failure.
+    publish({ providers: [] }); setError("Quota service unavailable");
+    const expanded = await frame();
+    assert.match(expanded, /QUOTA Quota check failed: Quota service unavailable/);
+    assert.doesNotMatch(expanded, /12 USD|Work/);
+    ui.togglePulse(store);
+    assert.match(await frame(), /Quota check failed/);
+    setError(undefined);
+    assert.doesNotMatch(await frame(), /quota/i, "successful empty discovery clears the warning");
+  } finally { rendered.renderer.destroy(); store.disposeSignals(); }
+});
+
 test("native Token Pulse Quota panel keeps refresh reachable and scrolls account limits, errors and reset times", async () => {
   const ui = await uiPromise!;
   const api = host(32, 16);
@@ -781,6 +818,13 @@ test("native Token Pulse Quota panel keeps refresh reachable and scrolls account
     rendered.mockInput.pressKey("r");
     assert.equal(refreshes, 2, "both click and plain r request a refresh");
     rendered.mockInput.pressKey("r", { ctrl: true }); assert.equal(refreshes, 2);
+    setError("Service unreachable"); await rendered.renderOnce(); await rendered.renderOnce();
+    assert.ok(scroll.focused && scroll.scrollTop > 0, "a refresh failure does not take focus or jump back to the top");
+    assert.match(rendered.captureCharFrame(), /Service\s+unreachable[\s\S]*\[r\] Refresh/);
+    publish({ providers: [] }); await rendered.renderOnce();
+    assert.match(rendered.captureCharFrame(), /Service\s+unreachable[\s\S]*\[r\] Refresh/);
+    setError(undefined); await rendered.renderOnce();
+    assert.doesNotMatch(rendered.captureCharFrame(), /unreachable/);
     assert.equal(watchers, 1);
   } finally { rendered.renderer.destroy(); }
   assert.equal(watchers, 0, "closing the panel stops its subscription");
@@ -1042,6 +1086,45 @@ test("native session-tree selector switches direct details, retains ledger-only 
       assert.equal(store.records.length, 0);
     } finally { rendered.renderer.destroy(); store.disposeSignals(); }
   }
+});
+
+test("native history keeps long counts and costs reachable by keyboard on short terminals", async () => {
+  const ui = await uiPromise!;
+  const store = readyStore(ui, 100);
+  store.records = Array.from({ length: 24 }, (_, i) => ({
+    version: 1, messageID: `long-${i}`, sessionID: "root", model: "fixture-model",
+    tokens: { input: 100, output: 12345, reasoning: 6789, cacheRead: 0, cacheWrite: 0 },
+    cost: 12345.6789, time: { start: (i + 1) * 1000 }, samples: [],
+  }));
+  const api = host(80, 24);
+  const rendered = await testRender(() => ui.__testHistoryView({ api, store, sessionID: "root", options: ui.resolveOptions({}) }), { width: 80, height: 24 });
+  try {
+    assert.match(ui.formatHistoryRow(store.records[0]), /12,345\/6,789\s+\$12,345\.6789$/);
+    for (const [width, height] of [[80, 24], [40, 24], [80, 16], [80, 24]]) {
+      rendered.resize(width, height);
+      await rendered.renderOnce(); await rendered.renderOnce(); await rendered.renderOnce();
+      const page = rendered.renderer.root.getChildren()[0];
+      const scroll = page.getChildren().find((node) => node instanceof ScrollBoxRenderable) as ScrollBoxRenderable;
+      const size = `${width}x${height}`;
+      assert.ok(scroll.focused && scroll.viewport.height > 0 && scroll.viewport.y < height, `${size}: usable keyboard viewport`);
+      let frames = rendered.captureCharFrame();
+      if (width === 80 && height === 24) assert.match(frames, /00:00:24 root/, "normal height keeps recent records in view");
+      const start = scroll.scrollTop;
+      for (let i = 0; i < scroll.scrollHeight; i++) {
+        const before = scroll.scrollTop;
+        rendered.mockInput.pressArrow("down"); await rendered.renderOnce();
+        if (scroll.scrollTop === before) break;
+        frames += rendered.captureCharFrame();
+      }
+      assert.ok(scroll.scrollTop > start, `${size}: down arrow scrolls`);
+      assert.match(frames, /Session only[\s\S]*Including subagents[\s\S]*00:00:24 root[\s\S]*00:00:01 root/, size);
+      assert.match(frames, /12,345\/6,789\s+\$12,345\.6789/, size);
+      const end = scroll.scrollTop;
+      rendered.mockInput.pressArrow("up"); await rendered.renderOnce();
+      assert.ok(scroll.scrollTop < end, `${size}: up arrow scrolls back`);
+      scroll.scrollTo(0); await rendered.renderOnce();
+    }
+  } finally { rendered.renderer.destroy(); store.disposeSignals(); }
 });
 
 test("native complete history page keeps summary lines separate from its scrollable records", async () => {
