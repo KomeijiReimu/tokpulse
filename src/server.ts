@@ -581,11 +581,12 @@ export const server: Plugin = async (input: PluginInput, pluginOptions?: PluginO
   committersByStorage.set(storage, usage);
   await migrateDefaultLedgers(baseDirectory, { historyPath, totalsPath: totals.path, runsPath: activity.ledger.path });
   await recoverHistoryFile(historyPath, lease);
-  try { await usage.recover(); }
-  catch (error) {
+  const recovery = await usage.recover().catch(async (error) => {
     if (!isCorruptTotalsError(error)) throw error;
-    await totals.quarantine(); await usage.recover();
-  }
+    await totals.quarantine(); return usage.recover();
+  });
+  pendingUsageByStorage.set(storage, recovery.pendingCount);
+  if (recovery.pendingCount) warn(`usage recovery incomplete; ${recovery.pendingCount} records pending retry`, recovery.error);
   let eventQueue: Promise<void> = initializeActivityRuntime(activity);
   await eventQueue;
   await removeLegacyWriterLocks(baseDirectory, paths);

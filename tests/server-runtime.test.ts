@@ -84,6 +84,27 @@ test("backend retires completed response and progress objects beyond the history
   }, 1);
 });
 
+test("a failed recovery reports unconfirmed usage and retries it on control traffic", async () => {
+  await backendCase(async ({ send, restart, stats, path }) => {
+    await send(completionFact("restore", 7, 0, 0, 10));
+    await removeFiles(join(dirname(path), "totals.json"));
+    const rename = fixtureFS.rename;
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    const failure = spyOn(fixtureFS, "rename").mockImplementation(async (from: any, to: any) => {
+      if (String(to).endsWith("totals.json")) throw Object.assign(new Error("recovery ENOSPC"), { code: "ENOSPC" });
+      return rename(from, to);
+    });
+    try {
+      await restart();
+      assert.equal(stats().durablePending, 1);
+      assert.match(warning.mock.calls.flat().join(" "), /recovery ENOSPC/);
+    } finally { failure.mockRestore(); warning.mockRestore(); }
+    await send({ type: "session.idle", properties: { sessionID: "s" } });
+    assert.equal(stats().durablePending, 0);
+    assert.equal((await readTotals(path)).sessions.s.tokens.output, 7);
+  });
+});
+
 test("ending one tool cannot delete another session, execution or step", async () => {
   await backendCase(async ({ send, stats }) => {
     const owners = [["a", "e1", "m1"], ["b", "e1", "m1"], ["a", "e2", "m1"], ["a", "e1", "m2"]];

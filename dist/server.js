@@ -563,13 +563,13 @@ export const server = async (input, pluginOptions) => {
       runsPath: activity.ledger.path
     });
     await recoverHistoryFile(historyPath, lease);
-    try {
-      await usage.recover();
-    } catch (error) {
+    const recovery = await usage.recover().catch(async error => {
       if (!isCorruptTotalsError(error)) throw error;
       await totals.quarantine();
-      await usage.recover();
-    }
+      return usage.recover();
+    });
+    pendingUsageByStorage.set(storage, recovery.pendingCount);
+    if (recovery.pendingCount) warn(`usage recovery incomplete; ${recovery.pendingCount} records pending retry`, recovery.error);
     let eventQueue = initializeActivityRuntime(activity);
     await eventQueue;
     await removeLegacyWriterLocks(baseDirectory, paths);

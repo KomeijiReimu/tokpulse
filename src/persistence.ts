@@ -31,7 +31,7 @@ export interface ReliableActivityWriterOptions {
 }
 export interface UsageCommitReport { committed: boolean; pendingCount: number; }
 export interface UsageCommitter {
-  recover(): Promise<void>;
+  recover(): Promise<{ pendingCount: number; error?: unknown }>;
   upsert(record: HistoryRecord): Promise<UsageCommitReport>;
   retryPending(): Promise<{ pendingCount: number }>;
   close(): Promise<{ pendingCount: number }>;

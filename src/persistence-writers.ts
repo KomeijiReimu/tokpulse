@@ -120,17 +120,21 @@ export function createUsageCommitter(history: HistoryStorage, totals: TotalsStor
       if (!state.retainedMessageIDs.has(record.messageID)) pruneDirty = true;
     }
   };
-  const batch = async (ids: readonly string[], initial?: HistoryMutationSnapshot): Promise<void> => {
+  const batch = async (ids: readonly string[], initial?: HistoryMutationSnapshot) => {
     if (!ids.length) return;
     let state = initial;
+    let failure: { error: unknown } | undefined;
     for (const id of ids) {
       try { state = await persist(id) ?? state; }
-      catch (error) { if (isCorruptTotalsError(error)) throw error; }
+      catch (error) {
+        if (isCorruptTotalsError(error)) throw error;
+        failure ??= { error };
+      }
     }
     state ??= await snapshot();
     const byID = new Map(state.records.map((record) => [record.messageID, record]));
     const records = ids.filter((id) => !notDurable.has(id)).map((id) => byID.get(id)).filter((record): record is HistoryRecord => !!record);
-    if (!records.length) return;
+    if (!records.length) return failure;
     try {
       // One atomic totals publication confirms the entire canonical batch.
       // On uncertain failure NONE of these protections are removed; replay
@@ -140,7 +144,9 @@ export function createUsageCommitter(history: HistoryStorage, totals: TotalsStor
     } catch (error) {
       if (isCorruptTotalsError(error)) throw error;
       for (const id of ids) if (pending.delete(id)) pending.add(id);
+      return { error };
     }
+    return failure;
   };
   const retry = async (skip?: string, state?: HistoryMutationSnapshot) => {
     const candidates: string[] = [];
@@ -159,9 +165,11 @@ export function createUsageCommitter(history: HistoryStorage, totals: TotalsStor
       for (const record of records) pending.add(record.messageID);
       // Complete recovery is one reconciliation transaction, not N ledger
       // loads/serializations. Empty startup still initializes/migrates totals.
-      if (records.length) await batch(records.map((record) => record.messageID), await snapshot(records));
+      let failure;
+      if (records.length) failure = await batch(records.map((record) => record.messageID), await snapshot(records));
       else await totals.seed([]);
       await prune();
+      return { pendingCount: pending.size, ...failure };
     }),
     upsert(input) {
       if (closed) return Promise.reject(new Error("Usage committer is closed"));

@@ -149,7 +149,7 @@ test("large recovery preserves all usage with constant ledger I/O", async (conte
   const usage = createUsageCommitter(history, totals);
   const io = countIO(paths);
   try {
-    await usage.recover();
+    assert.deepEqual(await usage.recover(), { pendingCount: 0 });
     assert.deepEqual(io.counts, { historyReads: 2, totalsReads: 1, historyWrites: 1, totalsWrites: 1, totalsSerializations: 1 });
   } finally { io.restore(); }
   const ledger = await totals.read();
@@ -164,7 +164,7 @@ test("idle retries and clean close perform zero ledger I/O", async (context) => 
   const { paths, lease } = await fixture(context);
   const history = createHistoryStorage(paths.historyPath, { lease });
   const usage = createUsageCommitter(history, createTotalsStorage(paths.totalsPath, { lease }));
-  await usage.recover();
+  assert.deepEqual(await usage.recover(), { pendingCount: 0 });
   const io = countIO(paths);
   try {
     for (let index = 0; index < 10; index++) assert.equal((await usage.retryPending()).pendingCount, 0);
@@ -197,15 +197,18 @@ test("failed or uncertain recovery batch protects every canonical contribution u
   const history = createHistoryStorage(paths.historyPath, { maxRecords: 1, lease });
   const totals = createTotalsStorage(paths.totalsPath, { lease });
   const applyMany = totals.applyMany.bind(totals);
+  const failure = new Error("EIO");
   let mode = "failed";
   totals.applyMany = async (...args) => {
-    if (mode === "failed") throw new Error("EIO");
+    if (mode === "failed") throw failure;
     const result = await applyMany(...args);
     if (mode === "uncertain") throw new Error("EIO after rename");
     return result;
   };
   const usage = createUsageCommitter(history, totals);
-  await usage.recover();
+  const recovery = await usage.recover();
+  assert.equal(recovery.pendingCount, 3);
+  assert.equal(recovery.error, failure);
   assert.equal((await history.readAll()).length, 3);
   mode = "uncertain";
   assert.equal((await usage.retryPending()).pendingCount, 3);
