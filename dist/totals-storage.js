@@ -163,8 +163,9 @@ async function readExistingLedger(path) {
   return parseTotalsJson(content);
 }
 async function persistLedger(path, ledger) {
-  await writeTotalsFile(path, ledger);
-  return cloneLedger(ledger);
+  const snapshot = cloneLedger(ledger);
+  await replaceLedgerText(path, `${JSON.stringify(snapshot)}\n`);
+  return snapshot;
 }
 async function quarantineFile(path) {
   await inspectLedgerFile(path);
@@ -175,9 +176,6 @@ async function quarantineFile(path) {
     if (isNodeError(error) && error.code === "ENOENT") return;
     throw error;
   }
-}
-async function writeTotalsFile(path, ledger) {
-  await replaceLedgerText(path, `${JSON.stringify(cloneLedger(ledger))}\n`);
 }
 function parseTotalsJson(content) {
   return coerceLedger(JSON.parse(content));
@@ -583,6 +581,7 @@ function coerceLedger(value) {
     open[messageID] = coerceContribution(contributionValue);
   }
   const settled = coerceSettled(value.settled);
+  const sessionAgents = cloneSessionAgents(value.sessionAgents);
   return {
     version: TOTALS_VERSION,
     ...(value.generationBasisVersion === GENERATION_BASIS_VERSION ? {
@@ -597,8 +596,8 @@ function coerceLedger(value) {
     ...(value.messageScopes !== undefined ? {
       messageScopes: cloneMessageScopes(value.messageScopes, settled)
     } : {}),
-    ...(cloneSessionAgents(value.sessionAgents) ? {
-      sessionAgents: cloneSessionAgents(value.sessionAgents)
+    ...(sessionAgents ? {
+      sessionAgents
     } : {})
   };
 }

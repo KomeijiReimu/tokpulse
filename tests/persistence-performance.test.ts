@@ -29,6 +29,7 @@ function countIO(paths: { historyPath: string; totalsPath: string }, fault?: { p
   const open = fs.open;
   const rename = fs.rename;
   const stringify = JSON.stringify;
+  let lastSerializedTotals: unknown;
   const opened = spyOn(fs, "open").mockImplementation((path: Parameters<typeof open>[0], flags: Parameters<typeof open>[1], mode?: Parameters<typeof open>[2]) => {
     if (String(path) === paths.historyPath) counts.historyReads++;
     if (String(path) === paths.totalsPath) counts.totalsReads++;
@@ -42,10 +43,14 @@ function countIO(paths: { historyPath: string; totalsPath: string }, fault?: { p
     if (String(to) === paths.totalsPath && fault?.phase === "after") throw new Error("EIO after publication");
   });
   const serialized = spyOn(JSON, "stringify").mockImplementation((value: any, replacer?: any, space?: any) => {
-    if (value?.sessions && value?.open && value?.settled) counts.totalsSerializations++;
+    if (value?.sessions && value?.open && value?.settled) {
+      counts.totalsSerializations++;
+      lastSerializedTotals = value;
+    }
     return stringify(value, replacer, space);
   });
-  return { counts, restore() { opened.mockRestore(); renamed.mockRestore(); serialized.mockRestore(); } };
+  return { counts, get lastSerializedTotals() { return lastSerializedTotals; },
+    restore() { opened.mockRestore(); renamed.mockRestore(); serialized.mockRestore(); } };
 }
 
 test("large metadata batch publishes once and replay does not amplify writes", async (context) => {
@@ -58,6 +63,7 @@ test("large metadata batch publishes once and replay does not amplify writes", a
   const io = countIO(paths);
   try {
     const canonical = await totals.setSessionMetadataMany(updates);
+    assert.ok(io.lastSerializedTotals === canonical, "return the published snapshot without cloning it again");
     assert.deepEqual(io.counts, { historyReads: 0, totalsReads: 1, historyWrites: 0, totalsWrites: 1, totalsSerializations: 1 });
     assert.deepEqual(canonical.sessions, before.sessions);
     assert.equal(Object.keys(canonical.sessionScopes!).length, size);
