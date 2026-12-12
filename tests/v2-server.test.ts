@@ -1209,6 +1209,69 @@ test("disposal waits for an admitted in-flight append before releasing ownership
   } finally { release?.(); spy.mockRestore(); }
 });
 
+for (const target of ["totals", "history"] as const) {
+  for (const persistent of [false, true]) test(`V2 completion ${target} read EIO (${persistent ? "persistent" : "once"}) preserves exact usage and allows replay`, async () => {
+    await fixture(async ({ directory, path, base, send, raw, read, cleanup, restart }) => {
+      const identity = { sessionID: "s", assistantMessageID: "m", finish: "stop" } as const;
+      await send("session.step.ended", { ...identity, tokens: { input: 1, output: 2, reasoning: 5, cache: { read: 22, write: 3 } }, cost: 8 }, 10);
+      const totalsPath = join(directory, "totals.json");
+      if (target === "totals") {
+        // Only the reversible settled snapshot survives the history window.
+        await cleanup();
+        const { totals } = await read();
+        totals.settled.m = totals.open.m;
+        delete totals.open.m;
+        await fileSystem.writeFile(totalsPath, JSON.stringify(totals));
+        await fileSystem.writeFile(path, "");
+        await restart();
+      }
+      const before = await read();
+      assert.equal((before.totals.settled.m ?? before.totals.open.m).update.revision, 1);
+      const correction = (seq: number, usage: object) => raw({ type: "session.step.ended", id: `evt_${seq}`,
+        created: base + seq * 10, location: { directory }, durable: { aggregateID: "s", seq, version: 1 }, data: { ...identity, ...usage } });
+      const partial = { tokens: { input: 1, output: 2 } };
+      const zeroReasoning = { tokens: { ...partial.tokens, reasoning: 0 } };
+      const open = fileSystem.open;
+      let attempts = 0;
+      const warnings = spyOn(console, "warn").mockImplementation(() => {});
+      const fault = spyOn(fileSystem, "open").mockImplementation(async (...args: Parameters<typeof open>) => {
+        if (String(args[0]) === (target === "totals" ? totalsPath : path) && (++attempts === 1 || persistent)) {
+          throw Object.assign(new Error(`${target} EIO`), { code: "EIO" });
+        }
+        return open(...args);
+      });
+      try {
+        await correction(2, partial);
+        assert.equal(attempts, 2, "only the failed prior read gets one retry");
+        if (persistent) {
+          // Even an otherwise admissible correction cannot infer missing cache/cost.
+          await correction(3, zeroReasoning);
+          assert.equal(attempts, 4);
+          assert.ok(warnings.mock.calls.some(([message]: string[]) => message.includes(`${target} EIO`) && message.includes("message m")));
+        }
+      } finally { fault.mockRestore(); warnings.mockRestore(); }
+      for (const replay of [false, true]) {
+        if (replay) await correction(2, partial);
+        const after = await read();
+        assert.deepEqual(after.records, before.records);
+        assert.deepEqual(after.totals.sessions.s, before.totals.sessions.s);
+        assert.deepEqual(after.totals.settled.m ?? after.totals.open.m, before.totals.settled.m ?? before.totals.open.m);
+      }
+      await correction(3, zeroReasoning);
+      const corrected = await read();
+      assert.equal(corrected.records[0].update.revision, 3);
+      assert.deepEqual(corrected.totals.sessions.s, { responseCount: 1, cost: 8,
+        tokens: { ...partial.tokens, reasoning: 0, cacheRead: 22, cacheWrite: 3 } });
+      await correction(4, { tokens: { ...partial.tokens, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 });
+      const zero = await read();
+      assert.deepEqual(zero.totals.sessions.s, { responseCount: 1, cost: 0,
+        tokens: { ...partial.tokens, reasoning: 0, cacheRead: 0, cacheWrite: 0 } });
+      assert.deepEqual(zero.records[0].tokens, zero.totals.sessions.s.tokens);
+      assert.equal(zero.records[0].cost, 0);
+    });
+  });
+}
+
 test("exact usage survives totals EIO, another session with a one-record window, and backend restart", async () => {
   await fixture(async ({ base, directory, send, read, restart }) => {
     await send("session.step.started", { sessionID: "A", assistantMessageID: "msg_A", agent: "build", model, started: base }, 0);

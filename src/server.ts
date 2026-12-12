@@ -125,6 +125,9 @@ interface PendingPersistence {
   bytes: number;
 }
 interface SourceRuntime {
+  // Startup provisional IDs are not in completedMessageIDs. Undefined means
+  // recovery could not establish a complete index of earlier contributions.
+  initialProvisionalIDs?: ReadonlySet<string>;
   signal: AbortSignal;
   background: Set<Promise<void>>;
   lastControlID?: string;
@@ -595,12 +598,15 @@ export const server: Plugin = async (input: PluginInput, pluginOptions?: PluginO
   const completedMessageIDs = new Set<string>();
   const metadata = runtimeContentMetadata(active);
   const persisted = await totals.read().catch(() => undefined);
+  const initialProvisionalIDs = persisted && !recovery.pendingCount ? new Set<string>() : undefined;
   for (const [id, contribution] of Object.entries(persisted?.open ?? {})) {
     if (contribution.quality === "exact") { completedMessageIDs.add(id); metadata.completed.add(id); }
+    else initialProvisionalIDs?.add(id);
   }
   for (const id of Object.keys(persisted?.settled ?? {})) { completedMessageIDs.add(id); metadata.completed.add(id); }
   const parentSessionCache = new Map<string, string | undefined>();
   const source: SourceRuntime = {
+    initialProvisionalIDs,
     signal: shutdownSignal, background: new Set(),
     scopes: createScopeRegistry(persisted?.sessionScopes),
     persistedScopes: new Map(Object.entries(persisted?.sessionScopes ?? {}).map(([id, proof]) => [id, JSON.stringify(proof)])),
@@ -1912,14 +1918,30 @@ async function handleMessageUpdated(
   }
   if (isSnapshotIngress(event, properties)) return;
   const source = sourcesByRuntime.get(active)!;
-  // A failed history write must not prevent building the full completion from
-  // LIVE evidence. A retained non-LIVE candidate also survives partial/replayed
-  // completion facts without regenerating its calibrated samples or clocks.
-  const retained = await storage.read().catch((error) => { warn("history read failed", error); return []; });
-  const previous = source.pendingPersistence.get(messageID)?.record ?? retained.find((record) => record.messageID === messageID);
-  const ledger = await totals.read().catch(() => undefined);
+  // The stores already translate ENOENT into an empty collection. A rejected
+  // read is unknown, not evidence that a correction has no prior contribution.
+  const readPrior = async <T>(name: string, read: () => Promise<T>) => {
+    try { return await read().catch(() => read()); }
+    catch (error) {
+      warn(`completion ${name} read failed twice for message ${messageID}; usage unconfirmed`, error);
+      return undefined;
+    }
+  };
+  const retained = await readPrior("history", storage.read);
+  const previous = source.pendingPersistence.get(messageID)?.record ?? retained?.find((record) => record.messageID === messageID);
+  const ledger = await readPrior("totals", totals.read);
   const snapshot = (ledger && Object.prototype.hasOwnProperty.call(ledger.open, messageID) ? ledger.open[messageID] : undefined)
     ?? (ledger && Object.prototype.hasOwnProperty.call(ledger.settled, messageID) ? ledger.settled[messageID] : undefined);
+  const exactTokens = tokenFields(info.tokens);
+  if (!retained || !ledger) {
+    // Only a first, directly owned LIVE completion can still enter the
+    // writer's bounded retry. Corrections must wait for a healthy replay.
+    const live = active.get(messageID);
+    if ((!retained && !ledger) || !live?.liveAssistant || live.sessionID !== sessionID || responseRuntime(active).current.get(sessionID) !== messageID
+      || !source.initialProvisionalIDs || source.initialProvisionalIDs.has(messageID)
+      || previous || snapshot || completedMessageIDs.has(messageID) || metadata.completed.has(messageID)
+      || exactTokens.input === undefined || exactTokens.output === undefined || exactTokens.reasoning === undefined || !hasNumber(info.cost)) return;
+  }
   if (snapshot === true) {
     // No reversible contribution survives. Do not reconstruct a history slot
     // or manufacture speed coverage from an already-accounted old response.
@@ -1929,7 +1951,6 @@ async function handleMessageUpdated(
     return;
   }
   const prior = previous ?? snapshot;
-  const exactTokens = tokenFields(info.tokens);
   // Missing reasoning is a partial correction, never an authoritative zero.
   // This applies to both retained history and reversible settled snapshots;
   // step fallback cannot make an incomplete completion correction authoritative.
