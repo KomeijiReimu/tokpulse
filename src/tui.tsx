@@ -3514,20 +3514,25 @@ export async function reloadActivity(
         reset = true; snapshots.runs.set(read.file, { cursor: delta.cursor, events: Array.from(delta.events) });
       } else {
         const snapshot = snapshots.runs.get(read.file)!;
-        snapshot.events.push(...delta.events); snapshot.cursor = delta.cursor;
+        for (const fact of delta.events) {
+          snapshot.events.push(fact);
+          if (!reset) added.push(fact);
+        }
+        snapshot.cursor = delta.cursor;
       }
-      added.push(...delta.events);
     }
     if (!succeeded) return false;
     if (!reset && !added.length) return !selection.retryNeeded;
-    const events = reset ? [...new Map(paths.flatMap((file) => snapshots.runs.get(file)?.events ?? [])
-      .map((fact) => [JSON.stringify(fact), fact])).values()] : added;
+    // The selector already deduplicates normalized facts by their entire payload.
+    // Reuse its result instead of serializing and indexing the whole ledger twice.
+    const events = !reset ? added : paths.length === 1 ? snapshots.runs.get(paths[0])!.events
+      : paths.flatMap((file) => snapshots.runs.get(file)?.events ?? []);
     model.canonicalParents(events, reset);
     let accepted: readonly ActivityEvent[];
     if (reset) {
-      store.activityEvents = events; value.canonical = store.activityEvents;
-      selection.counters.canonicalArrayCopies += events.length;
-      selection.reset(events); accepted = events;
+      accepted = store.activityEvents = selection.reset(events);
+      value.canonical = store.activityEvents;
+      selection.counters.canonicalArrayCopies += accepted.length;
     } else {
       selection.patch(); accepted = selection.addCanonical(events);
       for (const fact of accepted) store.activityEvents.push(fact);

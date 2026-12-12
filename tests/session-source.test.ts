@@ -1046,6 +1046,28 @@ test("fresh parent ownership follows canonical corrections; replay cannot restor
   } finally { await f.dispose(); }
 });
 
+test("cold activity replay shares full-fact deduplication with incremental and moved ledgers", async (t) => {
+  const base = await fixture(t), paths = await ledger(base, 11);
+  const f = host(base), store = createRuntimeStore(100);
+  const copy = join(base, "copy.jsonl"), original = await fs.readFile(paths.runs, "utf8");
+  try {
+    await fs.writeFile(paths.runs, original + original);
+    await fs.writeFile(copy, original);
+    await reloadActivity(store, f.bridge.api, paths.runs);
+    assert.equal(store.activityEvents.length, 2);
+    await reloadActivity(store, f.bridge.api, [paths.runs, copy]);
+    assert.equal(store.activityEvents.length, 2);
+    assert.equal(taskWallTimeForSession(store, "root", 1000), 11);
+    const changed = JSON.parse(original.trim().split("\n")[1]);
+    changed.observedAt++;
+    await fs.appendFile(copy, original + JSON.stringify(changed) + "\n");
+    await reloadActivity(store, f.bridge.api, [paths.runs, copy]);
+    assert.equal(store.activityEvents.length, 3, "a distinct payload sharing an event ID is not a replay");
+    await reloadActivity(store, f.bridge.api, copy);
+    assert.equal(store.activityEvents.length, 3);
+  } finally { store.disposed = true; tuiReadModel(store).dispose(); store.disposeSignals(); await f.dispose(); }
+});
+
 test("partial activity appends do not invent time and an atomic replacement leaves one frozen clock", async (t) => {
   const base = await fixture(t), paths = await ledger(base, 11);
   const f = host(base), store = createRuntimeStore(100); f.setSession("root", base);

@@ -1116,7 +1116,7 @@ export class TuiActivitySelection {
     }
   }
   reset(events) {
-    if (this.disposed) return;
+    if (this.disposed) return [];
     for (const [key, count] of Object.entries(activityProjectionDiagnostics(this.projector))) this.previousMetrics[key] = (this.previousMetrics[key] ?? 0) + count;
     this.projector = createActivityProjector();
     this.counters.canonicalResets++;
@@ -1149,11 +1149,11 @@ export class TuiActivitySelection {
     model.parentChanges.clear();
     model.scopeChanges.clear();
     this.rebuilding = true;
-    this.addCanonical(events, false);
+    const accepted = this.addCanonical(events, false);
     for (const fact of local) this.addLive(fact);
     this.rebuilding = false;
     for (const execution of this.executions.values()) this.select(execution);
-    return;
+    return accepted;
   }
   addCanonical(events, append = true) {
     if (this.disposed) return [];
