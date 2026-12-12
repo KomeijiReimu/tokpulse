@@ -30,7 +30,7 @@ export function createV2EventAdapter() {
   const starts = new Map<string, Map<string, RecordValue>>();
   type Work = { sessionID: string; executionID: string; workID: string; source: "step" | "tool";
     stepID?: string; start?: number; end?: number; scope: CompactScopeEvidence; model?: RecordValue; agent?: string; pureReady?: boolean };
-  type Execution = { id: string; sessionID: string; complete: boolean; terminal?: number; works: Set<string>; unready: number;
+  type Execution = { id: string; sessionID: string; complete: boolean; partial?: boolean; terminal?: number; terminalSequence?: number; works: Set<string>; unready: number;
     toolsByStep?: Map<string, string[]>; startedAt?: number; sourceSequence?: number; pureEmitted?: boolean; observing?: boolean };
   const current = new Map<string, Execution>();
   const executions = new Map<string, Execution>();
@@ -41,6 +41,14 @@ export function createV2EventAdapter() {
   let proofWorkChecks = 0;
   let stepToolChecks = 0;
   let invalidationHistoryChecks = 0;
+  const remember = (execution: Execution) => {
+    const history = bySession.get(execution.sessionID) ?? [];
+    const compare = (a: Execution, b: Execution) => a.sourceSequence !== undefined && b.sourceSequence !== undefined
+      ? a.sourceSequence - b.sourceSequence : (a.startedAt ?? 0) - (b.startedAt ?? 0);
+    if (!history.length || compare(history.at(-1)!, execution) <= 0) history.push(execution);
+    else { const index = history.findIndex((candidate) => compare(candidate, execution) > 0); history.splice(index, 0, execution); }
+    bySession.set(execution.sessionID, history);
+  };
   const updateWork = (execution: Execution, key: string, work: Work) => {
     const wasReady = works.get(key)?.pureReady === true;
     const ready = work.start !== undefined && work.end !== undefined
@@ -91,29 +99,48 @@ export function createV2EventAdapter() {
       const identity = { sessionID, messageID };
       const stepIdentity = JSON.stringify([sessionID, messageID]);
       const stepKey = (executionID: string) => JSON.stringify(["step", sessionID, executionID, messageID]);
-      const knownStep = () => works.get(stepKey(boundaryExecution().id)) ?? works.get(stepIDs.get(stepIdentity) ?? "");
+      const indexedStep = () => works.get(stepIDs.get(stepIdentity) ?? "");
       const sessionMetadata = () => emit("session.updated", { sessionID, info: { id: sessionID,
         agent: data.agent, title: data.title,
         ...(Object.prototype.hasOwnProperty.call(data, "parentID") || Object.prototype.hasOwnProperty.call(data, "parentSessionID")
           ? { parentID: data.parentID !== undefined ? data.parentID : data.parentSessionID } : {}),
         metadata: { magic_context: data.metadata?.magic_context, role: data.metadata?.role } } });
-      const partial = () => {
+      const partial = (startedAt = event.created) => {
+        const id = `partial:${event.id}`;
+        const replay = executions.get(id);
+        if (replay) return replay;
         let execution = current.get(sessionID);
         if (!execution) {
-          execution = { id: `partial:${event.id}`, sessionID, complete: false, works: new Set(), unready: 0 };
+          execution = { id, sessionID, partial: true, complete: false, works: new Set(), unready: 0,
+            startedAt, sourceSequence: event.durable?.seq };
           current.set(sessionID, execution); executions.set(execution.id, execution);
         }
         return execution;
       };
-      const boundaryExecution = () => {
-        const sequence = event.durable?.seq;
+      const sequence = event.durable?.seq;
+      const boundaryExecution = (timestamp = event.created, byTime = false) => {
+        const active = current.get(sessionID);
+        const started = (candidate: Execution) => !byTime && typeof sequence === "number" && candidate.sourceSequence !== undefined
+          ? candidate.sourceSequence <= sequence : candidate.startedAt !== undefined && candidate.startedAt <= timestamp;
+        // A moved execution has no local execution.started in the history.
+        // Its later boundaries still belong to it, but older ones do not.
+        if (active && started(active)) return active;
         const history = bySession.get(sessionID) ?? [];
         for (let index = history.length - 1; index >= 0; index--) {
           const candidate = history[index];
-          if (typeof sequence === "number" && candidate.sourceSequence !== undefined
-            ? candidate.sourceSequence <= sequence : candidate.startedAt !== undefined && candidate.startedAt <= event.created) return candidate;
+          if (started(candidate)) return candidate;
         }
-        return current.get(sessionID) ?? partial();
+        return active;
+      };
+      const afterTerminal = (execution: Execution, timestamp: number) => execution.terminal !== undefined
+        && (typeof sequence === "number" && execution.terminalSequence !== undefined
+          ? sequence > execution.terminalSequence : timestamp > execution.terminal);
+      const stepBoundary = () => {
+        const candidate = boundaryExecution();
+        const step = (candidate && works.get(stepKey(candidate.id))) ?? indexedStep();
+        const execution = step ? executions.get(step.executionID)!
+          : candidate && !afterTerminal(candidate, event.created) ? candidate : partial();
+        return { step, execution };
       };
       const fact = (value: RecordValue, timestamp = event.created) => emit("pulse.activity", {
         sessionID, fact: { ...value, sessionID, timestamp,
@@ -140,17 +167,14 @@ export function createV2EventAdapter() {
           if (typeof event.id !== "string" || transitions.has(event.id)) return [];
           transitions.add(event.id);
           const previous = current.get(sessionID);
-          const newer = !previous || (typeof event.durable?.seq === "number" && previous.sourceSequence !== undefined
-            ? event.durable.seq > previous.sourceSequence : event.created >= (previous.startedAt ?? -Infinity));
+          // A retry alone is not a start watermark: the real start can arrive later.
+          const newer = !previous || (previous.partial && !previous.works.size)
+            || (typeof sequence === "number" && previous.sourceSequence !== undefined
+              ? sequence > previous.sourceSequence : event.created >= (previous.startedAt ?? -Infinity));
           const execution: Execution = { id: event.id, sessionID, complete: newer, works: new Set(), unready: 0, startedAt: event.created, sourceSequence: event.durable?.seq, observing: newer };
           if (newer) current.set(sessionID, execution);
           executions.set(execution.id, execution);
-          const history = bySession.get(sessionID) ?? [];
-          const compare = (a: Execution, b: Execution) => a.sourceSequence !== undefined && b.sourceSequence !== undefined
-            ? a.sourceSequence - b.sourceSequence : (a.startedAt ?? 0) - (b.startedAt ?? 0);
-          if (!history.length || compare(history.at(-1)!, execution) <= 0) history.push(execution);
-          else { const index = history.findIndex((candidate) => compare(candidate, execution) > 0); history.splice(index, 0, execution); }
-          bySession.set(sessionID, history);
+          remember(execution);
           return [{ ...emit("session.status", { sessionID, status: { type: "busy" } }), executionID: execution.id }];
         }
         case "session.execution.succeeded":
@@ -158,7 +182,14 @@ export function createV2EventAdapter() {
         case "session.execution.interrupted": {
           if (typeof event.id !== "string" || transitions.has(event.id)) return [];
           transitions.add(event.id);
-          const execution = boundaryExecution(); execution.terminal = event.created;
+          const execution = boundaryExecution() ?? partial();
+          if (execution.terminal === undefined) {
+            execution.terminal = event.created;
+            execution.terminalSequence = sequence;
+            // Keep closed partials addressable by durable order even after a
+            // later execution reuses the same assistant message ID.
+            if (execution.partial) remember(execution);
+          }
           if (current.get(sessionID) === execution) current.delete(sessionID);
           const active = starts.get(sessionID);
           if (active) {
@@ -169,7 +200,7 @@ export function createV2EventAdapter() {
           return [{ ...emit(type, { sessionID }), executionID: execution.id }, ...pure(execution)];
         }
         case "session.retry.scheduled":
-          return [{ ...emit("session.next.retried", identity), executionID: boundaryExecution().id }];
+          return [{ ...emit("session.next.retried", identity), executionID: (boundaryExecution() ?? partial()).id }];
         case "session.step.started": {
           if (typeof messageID !== "string" || typeof sessionID !== "string") {
             const execution = current.get(sessionID); if (execution) execution.complete = false;
@@ -180,22 +211,25 @@ export function createV2EventAdapter() {
             // normalized info used by the shared scope classifier.
             model: { providerID: data.model?.providerID, id: data.model?.id, modelID: data.model?.id },
             time: { created: data.started } };
-          const history = bySession.get(sessionID) ?? [];
-          let startedExecution: Execution | undefined;
-          if (typeof data.started === "number") for (let index = history.length - 1; index >= 0; index--) {
-            const candidate = history[index];
-            if (candidate.startedAt !== undefined && candidate.startedAt <= data.started) { startedExecution = candidate; break; }
-          }
-          const execution = startedExecution ?? boundaryExecution();
+          const start = data.started ?? event.created;
+          const candidate = boundaryExecution(start);
+          // A correction may have a new envelope sequence but the original
+          // work time. Resolve it before opening any new partial observation.
+          const original = candidate?.startedAt !== undefined && start < candidate.startedAt
+            ? boundaryExecution(start, true) : candidate;
+          const prior = original ? works.get(stepKey(original.id)) : indexedStep();
+          const repair = prior && (prior.start === start || (prior.start === undefined && prior.end !== undefined && start <= prior.end));
+          const execution = repair ? executions.get(prior.executionID)!
+            : candidate && !afterTerminal(candidate, start) ? candidate : partial(start);
           const key = stepKey(execution.id);
           const known = works.get(key);
-          if (known?.end === undefined && execution.terminal === undefined) {
+          if (known?.end === undefined && execution.terminal === undefined && (!known || execution.observing)) {
             const active = starts.get(sessionID) ?? new Map<string, RecordValue>();
             active.set(key, info);
             starts.set(sessionID, active);
           }
           const work: Work = { ...known, sessionID, executionID: execution.id,
-            workID: messageID, source: "step", start: data.started ?? event.created, scope: localScope(info), model: info.model, agent: info.agent };
+            workID: messageID, source: "step", start, scope: localScope(info), model: info.model, agent: info.agent };
           updateWork(execution, key, work); stepIDs.set(stepIdentity, key);
           const proofs: RecordValue[] = [workFact(work, "start")];
           // A moved drain has no second execution.started. Only a fresh step
@@ -224,8 +258,7 @@ export function createV2EventAdapter() {
             const execution = current.get(sessionID); if (execution) execution.complete = false;
             return [];
           }
-          const known = knownStep();
-          const execution = known ? executions.get(known.executionID)! : boundaryExecution();
+          const { step: known, execution } = stepBoundary();
           const key = stepKey(execution.id);
           const active = starts.get(sessionID);
           const start = active?.get(key) ?? (known ? { agent: known.agent, model: known.model, time: { created: known.start } } : undefined);
@@ -258,8 +291,7 @@ export function createV2EventAdapter() {
             const execution = current.get(sessionID); if (execution) execution.complete = false;
             return [];
           }
-          const step = knownStep();
-          const execution = step ? executions.get(step.executionID)! : boundaryExecution();
+          const { step, execution } = stepBoundary();
           const key = JSON.stringify(["tool", sessionID, execution.id, step?.workID ?? messageID ?? null, data.id]);
           let tool = works.get(key);
           if (!tool) {
@@ -280,7 +312,7 @@ export function createV2EventAdapter() {
         }
         case "session.status":
         case "session.idle":
-          return [{ ...emit(event.type, { sessionID, status: data.status, state: data.state }), executionID: boundaryExecution().id }];
+          return [{ ...emit(event.type, { sessionID, status: data.status, state: data.state }), executionID: (boundaryExecution() ?? partial()).id }];
         case "server.connected":
           return [emit(event.type, {})];
         default:

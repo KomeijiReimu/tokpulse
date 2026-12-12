@@ -583,6 +583,83 @@ test("V2 fresh TUI conservatively retains an open instance across server restart
   });
 });
 
+test("V2 returning work after a closed local execution counts only the observed intervals", async () => {
+  await fixture(async ({ base, directory, send, read }) => {
+    await send("session.execution.started", { sessionID: "s" }, 1);
+    await send("session.execution.succeeded", { sessionID: "s" }, 10);
+    await send("session.execution.started", { sessionID: "s" }, 50, { location: { directory: join(directory, "elsewhere") } });
+    await send("session.step.started", { sessionID: "s", assistantMessageID: "return", agent: "build", model, started: base + 100 }, 105);
+    await send("session.step.ended", { sessionID: "s", assistantMessageID: "return", tokens, cost: 1, finish: "stop" }, 140);
+    await send("session.execution.succeeded", { sessionID: "s" }, 160);
+    const replay = replayActivity((await read()).facts);
+    assert.equal(replay.rootActiveMilliseconds.s, 69);
+    assert.deepEqual(replay.timelines.get("s")!.intervals.map(({ start, end }) => [start - base, end - base]),
+      [[1, 10], [100, 160]]);
+  });
+});
+
+test("V2 returning work uses one partial execution despite late boundaries and replay", () => {
+  const adapter = createV2EventAdapter();
+  const emit = (type: string, seq: number, created: number, assistantMessageID = "return", started = created) => adapter.events({
+    id: `${type}_${seq}`, type: `session.${type}`, created, durable: { seq },
+    data: { sessionID: "s", assistantMessageID, started, agent: "historian", model, id: "call" },
+  });
+  const old = emit("execution.started", 1, 1)[0].executionID;
+  emit("step.ended", 3, 9, "old");
+  emit("execution.succeeded", 4, 10);
+  adapter.invalidate("s");
+  const fresh = emit("step.started", 6, 10);
+  const partial = fresh[0].properties.executionID;
+  assert.notEqual(partial, old, "a later sequence at the same millisecond starts new work");
+  assert.equal(fresh.find(event => event.type === "session.status")?.executionID, partial);
+  assert.equal(adapter.retainedState().activeResponses, 1);
+  assert.equal(emit("execution.failed", 4, 10)[0].executionID, old);
+  const correction = emit("step.started", 7, 15, "old", 2);
+  assert.equal(correction[0].properties.executionID, old);
+  assert.equal(correction.some(event => event.type === "session.status"), false);
+  assert.equal(adapter.retainedState().activeResponses, 1);
+  for (const [type, seq] of [["tool.called", 8], ["tool.success", 9], ["step.ended", 10]] as const) {
+    assert.equal(emit(type, seq, 10 + seq).find(event => event.properties.fact)?.properties.fact.executionID, partial);
+  }
+  const terminal = emit("execution.succeeded", 11, 25);
+  assert.equal(terminal[0].executionID, partial);
+  assert.equal(terminal.some(event => event.properties.fact?.kind === "execution-scope"), false);
+  const replay = emit("step.started", 6, 10);
+  assert.equal(replay[0].properties.executionID, partial);
+  assert.equal(replay.some(event => event.type === "session.status"), false);
+  assert.equal(adapter.retainedState().activeResponses, 0);
+  assert.equal(adapter.retainedState().compactExecutions, 2);
+  emit("step.started", 12, 30, "next");
+  adapter.invalidate("s");
+  assert.equal(emit("step.started", 12, 30, "next").some(event => event.type === "session.status"), false);
+  assert.equal(adapter.retainedState().activeResponses, 0, "replay cannot revive an invalidated partial start");
+});
+
+test("V2 returning work replay cannot take a reused message ID from a later execution", () => {
+  const adapter = createV2EventAdapter();
+  const emit = (type: string, seq: number, started = seq) => adapter.events({
+    id: `${type}_${seq}`, type: `session.${type}`, created: seq, durable: { seq },
+    data: { sessionID: "s", assistantMessageID: "same", started, model, agent: "build" },
+  });
+  const old = emit("execution.started", 1)[0].executionID;
+  emit("step.started", 2);
+  emit("execution.succeeded", 3);
+  adapter.invalidate("s");
+  const partial = emit("step.started", 4)[0].properties.executionID;
+  assert.notEqual(partial, old);
+  emit("step.ended", 5);
+  emit("execution.succeeded", 6);
+  const fresh = emit("execution.started", 7)[0].executionID;
+  emit("step.started", 8);
+  assert.equal(emit("step.started", 4)[0].properties.executionID, partial);
+  assert.equal(emit("step.ended", 5)[0].properties.executionID, partial);
+  assert.equal(emit("step.started", 9, 2)[0].properties.executionID, old);
+  assert.equal(adapter.retainedState().activeResponses, 1);
+  const end = emit("step.ended", 10)[0].properties;
+  assert.equal(end.executionID, fresh);
+  assert.equal(end.info.time.created, 8);
+});
+
 test("V2 live execution moves A to B to A using only new step boundaries with no frontend", async () => {
   await fixture(async (a) => fixture(async (b) => {
     const base = a.base;
