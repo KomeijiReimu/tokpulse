@@ -1,6 +1,6 @@
 {
   "name": "@komeijireimu/tokpulse",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Token Pulse — session token usage, task time, and provider quotas for OpenCode",
   "license": "AGPL-3.0-or-later",
   "author": "KomeijiReimu",
