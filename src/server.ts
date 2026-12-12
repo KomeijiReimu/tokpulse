@@ -473,11 +473,12 @@ interface ResponseRuntime {
   tainted: Set<string>;
   connected: boolean;
   observedSince: number;
+  sessionGaps: Map<string, number>;
 }
 const responsesByRuntime = new WeakMap<Map<string, ActiveState>, ResponseRuntime>();
 function responseRuntime(active: Map<string, ActiveState>): ResponseRuntime {
   let runtime = responsesByRuntime.get(active);
-  if (!runtime) { runtime = { current: new Map(), closed: new Set(), pendingTaints: new Map(), tainted: new Set(), connected: false, observedSince: Infinity }; responsesByRuntime.set(active, runtime); }
+  if (!runtime) { runtime = { current: new Map(), closed: new Set(), pendingTaints: new Map(), tainted: new Set(), connected: false, observedSince: Infinity, sessionGaps: new Map() }; responsesByRuntime.set(active, runtime); }
   return runtime;
 }
 function taintResponse(active: Map<string, ActiveState>, state: ActiveState, reason: string): void {
@@ -1258,17 +1259,27 @@ async function isolateObservation(runtime: ActivityRuntime, active: Map<string, 
     runtime.sessionEpochs.set(id, randomUUID());
   }
   if (!sessionID) { runtime.instanceID = randomUUID(); runtime.nextSeq = 1; runtime.sessionEpochs.clear(); }
-  for (const [id, state] of active) if (!sessionID || state.sessionID === sessionID) active.delete(id);
   const responses = responseRuntime(active);
-  if (sessionID) { responses.current.delete(sessionID); responses.closed.add(sessionID); }
-  else { responses.current.clear(); responses.closed.clear(); }
-  responses.observedSince = Date.now();
   const metadata = runtimeContentMetadata(active);
-  metadata.progress.clear(); metadata.roles.clear();
+  if (sessionID) {
+    // A location change is a gap only for the moving session. Other sessions
+    // can still have in-flight metadata and delayed starts from this epoch.
+    for (const [id, state] of active) if (state.sessionID === sessionID) {
+      active.delete(id); metadata.progress.delete(id); metadata.roles.delete(id);
+    }
+    responses.current.delete(sessionID); responses.closed.add(sessionID);
+    responses.sessionGaps.set(sessionID, Date.now());
+  } else {
+    active.clear(); metadata.progress.clear(); metadata.roles.clear();
+    responses.current.clear(); responses.closed.clear(); responses.sessionGaps.clear();
+    responses.observedSince = Date.now();
+  }
   const source = sourcesByRuntime.get(active);
   if (source) {
     if (sessionID) source.queried.delete(sessionID); else source.queried.clear();
-    for (const id of source.outstanding) source.metadataGeneration.set(id, (source.metadataGeneration.get(id) ?? 0) + 1);
+    for (const id of source.outstanding) if (!sessionID || id === sessionID) {
+      source.metadataGeneration.set(id, (source.metadataGeneration.get(id) ?? 0) + 1);
+    }
     for (const [id, owner] of source.responseExecutions) if (!sessionID || owner.sessionID === sessionID) source.responseExecutions.delete(id);
     for (const [id, tool] of source.tools) if (!sessionID || tool.sessionID === sessionID) source.tools.delete(id);
     if (sessionID) {
@@ -1870,7 +1881,9 @@ async function handleMessageUpdated(
     // Old unfinished snapshots are not evidence of a new response in this runtime.
     if (metadata.completed.has(messageID) || isSnapshotIngress(event, properties)) return;
     const created = numberOrUndefined(info.time?.created ?? info.time?.start);
-    if (created === undefined || created < responseRuntime(active).observedSince || created > timestamp) return;
+    const runtime = responseRuntime(active);
+    const since = Math.max(runtime.observedSince, runtime.sessionGaps.get(sessionID) ?? -Infinity);
+    if (created === undefined || created < since || created > timestamp) return;
     if (active.get(messageID)?.liveAssistant === false) return;
     for (const candidate of active.values()) {
       if (candidate.sessionID !== sessionID || candidate.messageID === messageID || !candidate.liveAssistant) continue;
@@ -1890,7 +1903,6 @@ async function handleMessageUpdated(
         || (reportedUsage.output ?? 0) > 0 || (reportedUsage.reasoning ?? 0) > 0
         || ["in_progress", "in-progress", "recovering", "recovered"].includes(info.status);
       state.observedFromStart = created <= receivedAt
-        && created >= responseRuntime(active).observedSince
         && !alreadyGenerating && !state.legacy.hasData && !state.v2.hasData
         && ![...(cached.parts.values())].some((part) => part.snapshotBytes > 0 || part.deltaBytes > 0);
       state.progress = mergeContentProgress(createContentProgress({ fromCurrentStart: state.observedFromStart }), state.progress ?? cached);
@@ -1899,8 +1911,8 @@ async function handleMessageUpdated(
     bindPendingTaint(active, state);
     const notedAgent = normalizeAgentName(info.agent);
     if (notedAgent) state.agent = notedAgent;
-    responseRuntime(active).current.set(sessionID, messageID);
-    responseRuntime(active).closed.delete(sessionID);
+    runtime.current.set(sessionID, messageID);
+    runtime.closed.delete(sessionID);
     active.set(messageID, state);
     return;
   }
@@ -2622,8 +2634,9 @@ export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> 
         // Contradictory envelopes are not ownership proof for either location.
         const foreign = event.location?.directory !== ctx.location.directory
           ? event.location?.directory : dataLocation?.directory;
-        directories.delete(sessionID);
-        await sever(sessionID);
+        const wasLocal = directories.get(sessionID) === ctx.location.directory || activeDirectories.has(sessionID);
+        directories.delete(sessionID); metadataCache.delete(sessionID);
+        if (wasLocal) await sever(sessionID);
         await flush(sessionID, typeof foreign === "string" ? foreign : "");
       }
       return;

@@ -84,6 +84,31 @@ test("backend retires completed response and progress objects beyond the history
   }, 1);
 });
 
+test("a per-session observation gap preserves other sessions' live starts and pending ancestry", async () => {
+  let resolveParent!: (value: unknown) => void;
+  const parent = new Promise((resolve) => { resolveParent = resolve; });
+  await backendCase(async ({ send, stats, path }) => {
+    const start = (sessionID: string, id: string) => send({ type: "message.updated", timestamp: 100,
+      properties: { info: { sessionID, id, role: "assistant", time: { created: 90 } } } });
+    await start("local", "live");
+    await start("moving", "leaving");
+    assert.equal(stats().activeResponses, 2);
+    await send({ type: "pulse.observation.gap", sessionID: "moving" });
+    assert.equal(stats().activeResponses, 1);
+    assert.equal(stats().retainedRoles, 1);
+    assert.equal(stats().retainedProgress, 1);
+    await start("moving", "stale");
+    assert.equal(stats().activeResponses, 1, "the original observation is fenced for the moved session");
+    await start("peer", "delayed");
+    assert.equal(stats().activeResponses, 2, "a delayed local start remains eligible");
+    resolveParent({ data: { id: "local", parentID: "root" } });
+    await eventually(async () => (await readTotals(path)).sessionScopes?.local?.parentSessionID === "root");
+    await send({ type: "pulse.observation.gap" });
+    await start("peer", "before-reconnect");
+    assert.equal(stats().activeResponses, 0, "a transport gap still fences all sessions");
+  }, 10, { get: ({ path }: any) => path.id === "local" ? parent : undefined });
+});
+
 test("a failed recovery reports unconfirmed usage and retries it on control traffic", async () => {
   await backendCase(async ({ send, restart, stats, path }) => {
     await send(completionFact("restore", 7, 0, 0, 10));
