@@ -31,10 +31,9 @@ export function mergeTotalsSources(ledgers) {
         } : {})
       } : incoming;
     }
-    for (const field of ["sessionScopes", "messageScopes"]) {
-      if (!ledger[field]) continue;
-      const scopes = merged[field] ??= Object.create(null);
-      for (const [id, proof] of Object.entries(ledger[field])) scopes[id] = mergeScopeEvidence(scopes[id], proof);
+    if (ledger.sessionScopes) {
+      const scopes = merged.sessionScopes ??= Object.create(null);
+      for (const [id, proof] of Object.entries(ledger.sessionScopes)) scopes[id] = mergeScopeEvidence(scopes[id], proof);
     }
     if (ledger.sessionAgents) {
       const agents = merged.sessionAgents ??= Object.create(null);
@@ -43,21 +42,27 @@ export function mergeTotalsSources(ledgers) {
       }
     }
     // Settled takes precedence just as it does when applying a live record.
-    const snapshots = new Map(Object.entries(ledger.open).map(([id, contribution]) => [id, {
-      contribution: contribution,
-      settled: false
-    }]));
-    for (const [id, contribution] of Object.entries(ledger.settled)) snapshots.set(id, {
+    const snapshots = new Map();
+    for (const [id, contribution] of Object.entries(ledger.open)) snapshots.set(id, {
       contribution,
-      settled: true
+      settled: false
     });
+    for (const [id, contribution] of Object.entries(ledger.settled)) {
+      // Only this source's own proof can distinguish its marker from legacy usage.
+      const proof = ledger.messageScopes && Object.hasOwn(ledger.messageScopes, id) ? ledger.messageScopes[id] : undefined;
+      snapshots.set(id, {
+        contribution,
+        settled: true,
+        proof
+      });
+    }
     for (const [id, snapshot] of snapshots) {
       const copies = messages.get(id);
       if (copies) copies.push(snapshot);else messages.set(id, [snapshot]);
     }
   }
   for (const [messageID, copies] of messages) {
-    if (copies.length === 1) {
+    if (copies.length === 1 && !copies[0].proof) {
       const {
         contribution,
         settled
@@ -65,11 +70,16 @@ export function mergeTotalsSources(ledgers) {
       if (settled) merged.settled[messageID] = contribution;else merged.open[messageID] = contribution;
       continue;
     }
-    const snapshots = copies.map(copy => {
+    const proofs = [];
+    const snapshots = copies.flatMap(copy => {
       const next = copy.contribution;
-      if (next === true) throw new Error(`Cannot merge overlapping legacy settled contribution: ${messageID}`);
-      if (!next.excluded) adjustContribution(merged, next, -1);
-      return {
+      if (next === true) {
+        if (!copy.proof) throw new Error(`Cannot merge overlapping legacy settled contribution: ${messageID}`);
+        proofs.push(copy.proof);
+        return [];
+      }
+      if (next.excluded) proofs.push(next.excluded);else adjustContribution(merged, next, -1);
+      return [{
         contribution: next,
         settled: copy.settled,
         value: next.excluded ? null : {
@@ -78,10 +88,17 @@ export function mergeTotalsSources(ledgers) {
           cost: next.cost,
           speed: updateSpeedTotals(undefined, next.speed, 1) ?? emptySpeedTotals()
         }
-      };
+      }];
     });
     // Exclusion is sticky; quality wins before revision, even for newer provisional copies.
     const excluded = snapshots.filter(copy => copy.contribution.excluded);
+    proofs.sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+    const proof = proofs.length ? proofs.reduce(mergeScopeEvidence) : undefined;
+    if (proof && !excluded.length) {
+      merged.settled[messageID] = true;
+      (merged.messageScopes ??= Object.create(null))[messageID] = proof;
+      continue;
+    }
     const eligible = excluded.length ? excluded : snapshots;
     const exact = eligible.filter(copy => copy.contribution.quality === "exact");
     const candidates = exact.length ? exact : eligible;
@@ -104,14 +121,10 @@ export function mergeTotalsSources(ledgers) {
     const {
       settled
     } = equivalent[0];
-    if (excluded.length) {
-      const proofs = excluded.map(copy => copy.contribution.excluded);
-      proofs.sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
-      contribution = {
-        ...contribution,
-        excluded: proofs.reduce((previous, next) => mergeScopeEvidence(previous, next))
-      };
-    }
+    if (proof) contribution = {
+      ...contribution,
+      excluded: proof
+    };
     if (!contribution.excluded) adjustContribution(merged, contribution, 1);
     if (settled || contribution.excluded) merged.settled[messageID] = contribution;else merged.open[messageID] = contribution;
   }

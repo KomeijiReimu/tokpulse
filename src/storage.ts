@@ -302,7 +302,7 @@ function upsertRecord(records: readonly HistoryRecord[], record: HistoryRecord):
   const normalized = normalizeHistoryRecord(record);
   if (!normalized) throw new TypeError("Invalid history record");
   const existing = records.find((entry) => entry.messageID === normalized.messageID);
-  const chosen = existing && !isPreferredRecord(normalized, existing) ? mergeHistoryScope(existing, normalized) : mergeAcceptedRecord(normalized, existing);
+  const chosen = existing && !isPreferredRecord(normalized, existing, "upsert") ? mergeHistoryScope(existing, normalized) : mergeAcceptedRecord(normalized, existing);
   // First durable admission defines history order. Corrections (even newer
   // revisions) update in place, never turn an old completion into a new one.
   return existing
@@ -331,17 +331,18 @@ function mergeHistoryScope(candidate: HistoryRecord, existing: HistoryRecord): S
   return merged;
 }
 
-function isPreferredRecord(candidate: HistoryRecord, existing: HistoryRecord): boolean {
+function isPreferredRecord(candidate: HistoryRecord, existing: HistoryRecord, mode: "snapshot" | "upsert" = "snapshot"): boolean {
   const candidateQuality = candidate.quality ?? "exact";
   const existingQuality = existing.quality ?? "exact";
   const nextUpdate = (candidate as MeasuredHistoryRecord).update;
   const priorUpdate = (existing as MeasuredHistoryRecord).update;
-  if (nextUpdate) {
-    if (!isNewerCompletionUpdate(nextUpdate, priorUpdate)) return false;
-    return candidateQuality === "exact" || existingQuality !== "exact";
+  if (candidateQuality !== existingQuality) {
+    // Snapshots are peers. Only a live mutation can replay a stale update
+    // against an already accepted revision of the same message.
+    return candidateQuality === "exact" && (mode === "snapshot" || !nextUpdate || isNewerCompletionUpdate(nextUpdate, priorUpdate));
   }
-  if (priorUpdate && candidateQuality === existingQuality) return false;
-  if (candidateQuality !== existingQuality) return candidateQuality === "exact";
+  if (nextUpdate) return isNewerCompletionUpdate(nextUpdate, priorUpdate);
+  if (priorUpdate) return false;
   const candidateCompleteness = recordCompleteness(candidate);
   const existingCompleteness = recordCompleteness(existing);
   if (candidateCompleteness !== existingCompleteness) {

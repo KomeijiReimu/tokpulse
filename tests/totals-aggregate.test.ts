@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { OpenContribution, SessionDirectTotals, TotalsLedger } from "../src/totals-storage.js";
+import { getExcludedMessageIDs, projectTotalsGenerationBasis, type OpenContribution, type SessionDirectTotals, type TotalsLedger } from "../src/totals-storage.js";
 import { createTotalsRollupIndex, type TotalsRollup } from "../src/totals-aggregate.js";
 import { classifyMessageMetadata, classifySessionMetadata, type SessionScopes } from "../src/scope.js";
 import { mergeTotalsSources } from "../src/source-ledgers.js";
@@ -301,6 +301,65 @@ test("moved session unions durable totals, corrects copied messages once and ref
   const legacyOverlap: TotalsLedger = { version: 1, sessions: {}, open: {}, settled: { ["constructor"]: true as const } };
   assert.strictEqual(mergeTotalsSources([legacyOverlap]), legacyOverlap);
   assert.throws(() => mergeTotalsSources([before, legacyOverlap]), /overlapping legacy settled contribution: constructor/);
+});
+
+test("overlapping maintenance markers merge their own proofs but never authorize a legacy marker", () => {
+  const id = "constructor";
+  const first: TotalsLedger = {
+    version: 1, sessions: {}, open: {}, settled: { [id]: true as const },
+    messageScopes: { [id]: classifyMessageMetadata({ agent: "historian" }) },
+  };
+  const second: TotalsLedger = { ...first, messageScopes: { [id]: classifyMessageMetadata({ mode: "dreamer" }) } };
+  assert.strictEqual(mergeTotalsSources([first]), first);
+  const merged = mergeTotalsSources([first, second]);
+  assert.deepEqual(mergeTotalsSources([second, first]), merged);
+  const projected = projectTotalsGenerationBasis(merged);
+  assert.deepEqual(projected.sessions, {});
+  assert.equal(projected.settled[id], true);
+  assert.deepEqual(projected.messageScopes?.[id].reasons.slice().sort(), ["message-agent", "message-mode"]);
+
+  const legacy: TotalsLedger = { ...first, messageScopes: {} };
+  for (const sources of [[first, legacy], [legacy, first]]) {
+    assert.throws(() => mergeTotalsSources(sources), /overlapping legacy settled contribution: constructor/);
+  }
+});
+
+test("a proven marker removes only counted open and settled copies and retains all exclusion evidence", () => {
+  const prefix = usage(100);
+  prefix.responseCount = 10;
+  prefix.speed = emptySpeedTotals();
+  prefix.speed.response = { generatedTokens: 500, durationMs: 5000, responseCount: 10, estimatedResponseCount: 1, coverageGeneratedTokens: 500 };
+  prefix.speed.generation = { ...prefix.speed.generation, generatedTokens: 300, durationMs: 1500, responseCount: 7 };
+  const marker: TotalsLedger = {
+    version: 1, generationBasisVersion: GENERATION_BASIS_VERSION, sessions: { moved: prefix }, open: {}, settled: { mid: true },
+    messageScopes: { mid: classifyMessageMetadata({ agent: "historian" }) },
+  };
+  const counted = [10, 20].map((seed, index): TotalsLedger => {
+    const totals = usage(seed);
+    const mid: OpenContribution = {
+      sessionID: "moved", quality: "exact", tokens: totals.tokens, cost: totals.cost,
+      speed: { response: { generatedTokens: seed, durationMs: 200, estimated: true } },
+    };
+    totals.speed = updateSpeedTotals(undefined, mid.speed, 1);
+    return { version: 1, sessions: { moved: totals }, open: index ? {} : { mid }, settled: index ? { mid } : {} };
+  });
+  const excluded: TotalsLedger = {
+    version: 1, sessions: {}, open: {},
+    settled: { mid: { ...counted[0].open.mid, excluded: classifyMessageMetadata({ providerID: "magic-context" }) } },
+  };
+  for (const sources of [[marker, ...counted], [marker, ...counted, excluded]]) {
+    const originals = structuredClone(sources);
+    const merged = mergeTotalsSources(sources);
+    assert.deepEqual(mergeTotalsSources([...sources].reverse()), merged);
+    assert.deepEqual(sources, originals);
+    const projected = projectTotalsGenerationBasis(merged);
+    assert.deepEqual(projected.sessions, { moved: prefix });
+    assert.deepEqual(projected.open, {});
+    assert.ok(getExcludedMessageIDs(projected).has("mid"));
+    const mid = projected.settled.mid;
+    const proof = mid === true ? projected.messageScopes?.mid : mid.excluded;
+    assert.deepEqual(proof?.reasons.slice().sort(), sources.includes(excluded) ? ["magic-model", "message-agent"] : ["message-agent"]);
+  }
 });
 
 test("copied totals require comparable authority for conflicts, not source order or update metadata alone", () => {

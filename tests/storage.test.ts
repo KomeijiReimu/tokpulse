@@ -127,6 +127,24 @@ test("quality survives JSONL round trips and exact beats a later provisional sna
   assert.equal(stored[0]?.quality, "exact");
 });
 
+test("independent history snapshots prefer exact usage without admitting stale live writes", async (context) => {
+  const copy = (quality: "exact" | "provisional", revision: number, output: number): MeasuredHistoryRecord => ({
+    ...historyRecord("same", { quality, tokens: { input: 1, output, reasoning: 0, cacheRead: 0, cacheWrite: 0 } }),
+    update: { source: "live", instanceID: "server", sequence: revision, receivedAt: revision, revision,
+      fingerprint: quality, seenFingerprints: [] },
+  });
+  const exact = copy("exact", 2, 7), provisional = copy("provisional", 3, 0);
+  for (const pair of [[exact, provisional], [provisional, exact]]) {
+    assert.equal(mergeHistoryRecords([pair[0]], [pair[1]])[0].tokens.output, 7);
+    assert.equal(parseHistoryJsonl(pair.map(r => JSON.stringify(r)).join("\n"))[0].tokens.output, 7);
+    assert.equal(parseHistoryJsonl(serializeHistoryJsonl(pair))[0].tokens.output, 7);
+  }
+  const storage = createHistoryStorage(join(await makeTestDirectory(context), "live.jsonl"));
+  await storage.upsert(provisional);
+  await storage.upsert(exact);
+  assert.equal((await storage.read())[0].quality, "provisional");
+});
+
 test("legacy quality, samples and response measurements parse without changing usage", () => {
   const original = { ...historyRecord("legacy"), quality: undefined,
     tokens: { input: 1, output: 5, reasoning: 0, cacheRead: 3, cacheWrite: 4 },

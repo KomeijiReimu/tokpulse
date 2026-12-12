@@ -1886,6 +1886,11 @@ function preferredHistoryLayer(candidate, existing) {
   } : selected;
 }
 function selectPreferredHistoryLayer(candidate, existing) {
+  // Independent snapshots follow the same quality-first rule as merged totals.
+  // Live corrections still have to pass the replay fence below.
+  if (candidate.source === "disk" && existing.source === "disk" && candidate.quality !== existing.quality) {
+    return candidate.quality === "exact" ? candidate : existing;
+  }
   const authoritative = preferredUpdateLayer(candidate, existing);
   if (authoritative) return authoritative;
   const candidateQuality = candidate.quality ?? "exact";
@@ -2535,6 +2540,12 @@ export async function reloadHistory(store, api, path, totalsPath, maxRecords, ge
     store.optimistic.set(id, withCanonicalLedgerSpeed(store.totalsLedger, record));
   }
   for (const [sessionID, last] of store.lastCompletedBySession) {
+    // A newly discovered ledger can exclude the former LAST. Evict it before
+    // hydration so the most recent eligible response can take its place now.
+    if (!scopeEligible(store, sessionID, last.record.messageID)) {
+      store.lastCompletedBySession.delete(sessionID);
+      continue;
+    }
     const record = withCanonicalLedgerSpeed(store.totalsLedger, last.record);
     if (record !== last.record) store.lastCompletedBySession.set(sessionID, makeLastCompletedSnapshot(record, last.runEpoch));
   }

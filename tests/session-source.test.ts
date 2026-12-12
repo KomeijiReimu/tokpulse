@@ -908,6 +908,54 @@ test("history and totals accept independent successes without masking the failed
   } finally { await f.dispose(); for (const handle of handles.reverse()) handle.mockRestore(); spy.mockRestore(); warning.mockRestore(); }
 });
 
+test("a newer provisional copy never replaces exact history or LAST from another directory", async (t) => {
+  const base = await fixture(t), f = host(base), store = createRuntimeStore(100);
+  const copies = [];
+  for (const [quality, revision, output] of [["exact", 2, 7], ["provisional", 3, 0]] as const) {
+    const paths = await ledger(join(base, quality), 11);
+    const record = JSON.parse(await fs.readFile(paths.history, "utf8"));
+    record.quality = quality;
+    record.tokens.output = output;
+    record.update = { source: "live", instanceID: "server", sequence: revision, receivedAt: 100 * revision,
+      revision, fingerprint: quality, seenFingerprints: [] };
+    await fs.writeFile(paths.history, JSON.stringify(record) + "\n");
+    await fs.rm(paths.totals);
+    await createTotalsStorage(paths.totals).apply(record);
+    copies.push(paths);
+  }
+  try {
+    for (const files of [[copies[1], copies[0]], copies]) {
+      await reloadHistory(store, f.bridge.api, files.map(p => p.history), files.map(p => p.totals), 100);
+      assert.equal(store.totalsLedger.sessions.root.tokens.output, 7);
+      assert.equal(store.records.length, 1);
+      assert.equal(store.records[0].tokens.output, 7);
+      assert.equal(store.lastCompletedBySession.get("root")?.record.tokens.output, 7);
+    }
+  } finally { store.disposed = true; tuiReadModel(store).dispose(); store.disposeSignals(); await f.dispose(); }
+});
+
+test("discovering a previous directory retracts a maintenance completion without hiding user history", async (t) => {
+  const base = await fixture(t);
+  const previous = await moveLedger(join(base, "A"), 11, "root", 100);
+  const current = await moveLedger(join(base, "B"), 22, "root", 200);
+  await createTotalsStorage(previous.paths.totals).excludeMessage(current.record.messageID,
+    { version: 1, sourceScope: "magic-message", reasons: ["message-agent"] });
+  const f = host(base), store = createRuntimeStore(100);
+  try {
+    await reloadHistory(store, f.bridge.api, current.paths.history, current.paths.totals, 100);
+    assert.equal(selected(store), 22);
+    await reloadHistory(store, f.bridge.api, [previous.paths.history, current.paths.history],
+      [previous.paths.totals, current.paths.totals], 100);
+    assert.equal(store.sourceState.errors?.totals, undefined);
+    assert.equal(selected(store), 11);
+    assert.equal(store.totalsLedger.sessions.root.tokens.cacheRead, 99);
+    assert.equal(store.totalsLedger.sessions.root.responseCount, 1);
+    assert.deepEqual(store.records.map(record => record.messageID), [previous.record.messageID]);
+    assert.equal(store.lastCompletedBySession.get("root")?.record.messageID, previous.record.messageID);
+    assert.equal(store.diskRecords.length, 2, "raw history is retained");
+  } finally { store.disposed = true; tuiReadModel(store).dispose(); store.disposeSignals(); await f.dispose(); }
+});
+
 test("actual missing runs is not an empty reset, while a successfully opened empty file resets the known projection", async (t) => {
   const base = await fixture(t), paths = await ledger(base, 11);
   const f = host(base), store = createRuntimeStore(100); f.setSession("root", base);
