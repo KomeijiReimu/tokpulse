@@ -27,7 +27,7 @@ export class RevisionMap<Key, Value> extends Map<Key, Value> {
   override clear(): void { for (const key of this.keys()) this.changes.add(key); super.clear(); }
   discard(): void { super.clear(); this.changes.clear(); }
 }
-type Witness = { parent: Parent; origin: "canonical" | "live" | "cache"; identity?: string;
+type Witness = { parent: Parent; origin: "canonical" | "live" | "cache"; identity?: string; file?: string;
   sourceEpoch?: string; sourceSequence?: number; entityRevision?: number; proofEpoch?: number; proofBinding?: number; targetVersion?: number };
 type ParentEntry = { canonical?: Witness; live?: Witness; cache?: Witness; fresh?: Witness; version: number; conflict: boolean;
   liveConflict?: Witness; revalidate?: boolean; job?: symbol; requestedEpoch?: number; requestedVersion?: number;
@@ -208,6 +208,18 @@ export class TuiReadModel {
     const entry = this.witnesses.get(id) ?? { version: 0, conflict: false };
     const previous = entry[witness.origin];
     if (witness.origin === "cache" && (entry.canonical || entry.live)) { entry.cache = witness; return false; }
+    if (witness.origin === "canonical" && previous) {
+      // The host's durable sequence belongs to the SID. Collector-local seq
+      // and wall times cannot order events recorded in different directories.
+      if (witness.sourceSequence !== undefined && previous.sourceSequence !== undefined
+        && witness.sourceSequence !== previous.sourceSequence) {
+        if (witness.sourceSequence < previous.sourceSequence) return false;
+      } else if (witness.parent !== previous.parent && witness.file !== previous.file) {
+        entry.revalidate = true;
+      } else if (witness.parent === previous.parent && previous.sourceSequence !== undefined && witness.sourceSequence === undefined) {
+        return false;
+      }
+    }
     if (witness.origin === "live" && previous) {
       const comparable = witness.sourceEpoch && witness.sourceEpoch === previous.sourceEpoch
         && witness.sourceSequence !== undefined && previous.sourceSequence !== undefined;
@@ -273,7 +285,7 @@ export class TuiReadModel {
   // old fact is not a new parent observation, even in a later reader batch.
   // Full semantics (rather than an ID or parent value) preserve corrections.
   private readonly canonicalParentFacts = new Set<string>();
-  canonicalParents(events: readonly ActivityEvent[], reset: boolean): void {
+  canonicalParents(events: readonly ActivityEvent[], reset: boolean, file?: string): void {
     if (this.disposed || this.store.disposed) return;
     this.batchDepth++;
     if (reset) {
@@ -287,7 +299,7 @@ export class TuiReadModel {
       if (this.canonicalParentFacts.has(signature)) continue;
       this.canonicalParentFacts.add(signature);
       this.counters.parentVisits++;
-      this.observeParent(fact.sessionID, { parent: fact.parentSessionID || null, origin: "canonical",
+      this.observeParent(fact.sessionID, { parent: fact.parentSessionID || null, origin: "canonical", file,
         identity: fact.sourceEventID ?? fact.eventID, sourceEpoch: fact.instanceID, sourceSequence: fact.sourceSequence });
     }
     this.batchDepth--;

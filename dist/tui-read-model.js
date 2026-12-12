@@ -310,6 +310,17 @@ export class TuiReadModel {
       entry.cache = witness;
       return false;
     }
+    if (witness.origin === "canonical" && previous) {
+      // The host's durable sequence belongs to the SID. Collector-local seq
+      // and wall times cannot order events recorded in different directories.
+      if (witness.sourceSequence !== undefined && previous.sourceSequence !== undefined && witness.sourceSequence !== previous.sourceSequence) {
+        if (witness.sourceSequence < previous.sourceSequence) return false;
+      } else if (witness.parent !== previous.parent && witness.file !== previous.file) {
+        entry.revalidate = true;
+      } else if (witness.parent === previous.parent && previous.sourceSequence !== undefined && witness.sourceSequence === undefined) {
+        return false;
+      }
+    }
     if (witness.origin === "live" && previous) {
       const comparable = witness.sourceEpoch && witness.sourceEpoch === previous.sourceEpoch && witness.sourceSequence !== undefined && previous.sourceSequence !== undefined;
       if (comparable && witness.sourceSequence < previous.sourceSequence) return false;
@@ -408,7 +419,7 @@ export class TuiReadModel {
   // old fact is not a new parent observation, even in a later reader batch.
   // Full semantics (rather than an ID or parent value) preserve corrections.
   canonicalParentFacts = new Set();
-  canonicalParents(events, reset) {
+  canonicalParents(events, reset, file) {
     if (this.disposed || this.store.disposed) return;
     this.batchDepth++;
     if (reset) {
@@ -427,6 +438,7 @@ export class TuiReadModel {
       this.observeParent(fact.sessionID, {
         parent: fact.parentSessionID || null,
         origin: "canonical",
+        file,
         identity: fact.sourceEventID ?? fact.eventID,
         sourceEpoch: fact.instanceID,
         sourceSequence: fact.sourceSequence

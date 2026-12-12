@@ -3538,7 +3538,12 @@ export async function reloadActivity(
     // Reuse its result instead of serializing and indexing the whole ledger twice.
     const events = !reset ? added : paths.length === 1 ? snapshots.runs.get(paths[0])!.events
       : paths.flatMap((file) => snapshots.runs.get(file)?.events ?? []);
-    model.canonicalParents(events, reset);
+    // Keep the physical boundary for ancestry: append order is meaningful
+    // within a ledger, but the order of a session's directories is not.
+    for (const [index, read] of reads.entries()) {
+      const facts = reset ? snapshots.runs.get(read.file)?.events : read.delta?.events;
+      model.canonicalParents(facts ?? [], reset && index === 0, read.file);
+    }
     let accepted: readonly ActivityEvent[];
     if (reset) {
       accepted = store.activityEvents = selection.reset(events);

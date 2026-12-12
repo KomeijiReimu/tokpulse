@@ -1053,6 +1053,56 @@ test("read-only totals reject a symlink without losing known usage, then accept 
   } finally { await f.dispose(); warning.mockRestore(); }
 });
 
+test("moved parent corrections follow the session sequence, not file order or collector clocks", async (t) => {
+  const base = await fixture(t), paths = await ledger(base, 11, "child"), old = join(base, "old.jsonl");
+  const parent = (parentSessionID: string | null, sourceSequence: number, instanceID: string) => JSON.stringify({
+    version: 2, kind: "parent", sessionID: "child", parentSessionID, sourceSequence, instanceID,
+    eventID: `parent-${sourceSequence}`, timestamp: 1000 - sourceSequence, observedAt: 1000 - sourceSequence,
+  }) + "\n";
+  await fs.appendFile(paths.runs, parent("new", 20, "current"));
+  await fs.writeFile(old, parent("old", 10, "previous"));
+  const f = host(base), store = createRuntimeStore(100);
+  try {
+    await reloadHistory(store, f.bridge.api, paths.history, paths.totals, 100);
+    store.sourceScopes.observeSessionMetadata("old", { agent: "historian" });
+    for (const files of [[paths.runs, old], [old, paths.runs]]) {
+      assert.ok(await reloadActivity(store, f.bridge.api, files));
+      assert.equal(store.sessionParents.get("child"), "new");
+      assert.equal(buildSessionDetailsTree(store, "new").including.tokens.input, 11);
+      assert.equal(taskWallTimeForSession(store, "new", 2000), 11);
+      assert.equal(taskWallTimeForSession(store, "old", 2000), undefined);
+    }
+    await fs.appendFile(old, parent(null, 30, "previous"));
+    await reloadActivity(store, f.bridge.api, [old, paths.runs]);
+    await fs.appendFile(paths.runs, parent("new", 25, "current"));
+    await reloadActivity(store, f.bridge.api, [old, paths.runs]);
+    assert.equal(store.sessionParents.get("child"), null);
+    assert.equal(buildSessionDetailsTree(store, "new").including.responseCount, 0);
+    assert.equal(taskWallTimeForSession(store, "new", 2000), undefined);
+    assert.equal(taskWallTimeForSession(store, "child", 2000), 11);
+    assert.equal(tuiReadModel(store).diagnostics().parentConflicts, 0);
+  } finally { store.disposed = true; tuiReadModel(store).dispose(); store.disposeSignals(); await f.dispose(); }
+});
+
+test("conflicting parent facts in different files without durable order need fresh ownership", async (t) => {
+  const base = await fixture(t), paths = await ledger(base, 11, "child"), old = join(base, "old.jsonl");
+  const parent = (id: string, seq: number) => JSON.stringify({ version: 2, kind: "parent", sessionID: "child",
+    parentSessionID: id, instanceID: id, eventID: id, timestamp: seq, observedAt: seq, seq }) + "\n";
+  await fs.appendFile(paths.runs, parent("A", 1));
+  await fs.writeFile(old, parent("B", 999));
+  const f = host(base), store = createRuntimeStore(100);
+  let lookups = 0;
+  f.setSync(async id => { lookups++; f.sessions.set(id, { id, parentID: "C", location: { directory: base } }); });
+  try {
+    await reloadActivity(store, f.bridge.api, [paths.runs, old]);
+    await eventually(() => store.sessionParents.get("child") === "C", "the host, not the last file, must resolve ownership");
+    assert.equal(taskWallTimeForSession(store, "C", 2000), 11);
+    assert.equal(taskWallTimeForSession(store, "B", 2000), undefined);
+    await reloadActivity(store, f.bridge.api, [paths.runs, old]);
+    assert.equal(lookups, 1);
+  } finally { store.disposed = true; tuiReadModel(store).dispose(); store.disposeSignals(); await f.dispose(); }
+});
+
 test("fresh parent ownership follows canonical corrections; replay cannot restore a cleared edge", async (t) => {
   const base = await fixture(t), paths = await ledger(base, 11, "child");
   const parent = (parentSessionID: string | null, instanceID: string, seq: number, eventID: string) => normalizeActivityEvent({
