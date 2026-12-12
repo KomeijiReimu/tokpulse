@@ -90,9 +90,14 @@ export async function readActivityDelta(path: string, cursor?: ActivityReadCurso
     if (!Number.isSafeInteger(size) || size < 0) throw new Error("Activity ledger size exceeds safe offsets");
     const key = resolve(path);
     const previous = ActivityCursor.checkpoint(cursor);
-    let append = previous !== undefined && previous.path === key
-      && previous.stat.dev === stat.dev && previous.stat.ino === stat.ino && size > previous.size;
-    if (previous && previous.path === key && sameActivitySnapshot(previous.stat, stat)) {
+    const sameFile = previous !== undefined && previous.path === key
+      && previous.stat.dev === stat.dev && previous.stat.ino === stat.ino;
+    let append = sameFile && size > previous.size;
+    // An append can publish its timestamps just before its new size. Recheck
+    // only this ambiguous case; a stable equal-size overwrite still resets.
+    // Keep the captured EOF and let validation check the old prefix on growth.
+    if (sameFile && size === previous.size && (sameActivitySnapshot(previous.stat, stat)
+      || (await file.stat({ bigint: true })).size > stat.size)) {
       await assertActivitySnapshot(file, path, stat, previous);
       return { mode: "unchanged", events: [], cursor };
     }

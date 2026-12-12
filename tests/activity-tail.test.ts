@@ -69,6 +69,19 @@ for (const mode of ["cold", "reset", "append", "unchanged"] as const) {
   });
 }
 
+test("append metadata preceding growth does not cause a duplicate full replay", async (context) => {
+  const base = await directory(context), path = join(base, "runs"), ledger = createActivityLedger(path);
+  await ledger.append(fact("seed"));
+  const initial = await readActivityDelta(path);
+  // The first fstat can see the write timestamp before it sees the new size.
+  await fs.utimes(path, 1, 1);
+  await duringValidation(path, () => ledger.append(fact("next", 1)).then(() => {}), async () => {
+    const delta = await readActivityDelta(path, initial.cursor);
+    const followUp = await readActivityDelta(path, delta.cursor);
+    assert.deepEqual([...delta.events, ...followUp.events].map(e => e.eventID), ["next"]);
+  });
+});
+
 test("every validation can overlap another append without forcing reader quiescence or advancing beyond read bytes", async (context) => {
   const base = await directory(context), path = join(base, "runs");
   const ledger = createActivityLedger(path);
