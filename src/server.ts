@@ -881,39 +881,49 @@ async function initializeActivityRuntimeNow(runtime: ActivityRuntime): Promise<v
   runtime.nextSeq = (maxSeqByInstance.get(runtime.instanceID) ?? 0) + 1;
 
   const replay = replayActivity(existing);
+  // Use the globally eligible facts (including inherited scope exclusions), but
+  // never let a sibling execution's observations or stops bound an open tail.
+  const streams = new Map<string, { lifecycle: LifecycleActivityEvent[]; lastWork?: number }>();
+  for (const event of replay.events) {
+    if (event.instanceID === runtime.instanceID || !replay.timelines.get(event.sessionID)?.open) continue;
+    if (event.kind !== "lifecycle" && event.kind !== "work") continue;
+    const key = JSON.stringify([event.sessionID, event.instanceID, event.executionID ?? null]);
+    let stream = streams.get(key);
+    if (!stream) streams.set(key, stream = { lifecycle: [] });
+    if (event.kind === "lifecycle") stream.lifecycle.push(event);
+    else stream.lastWork = event.timestamp; // replay.events is ordered by timestamp
+  }
+
   const recovery: LifecycleActivityEvent[] = [];
-  for (const timeline of replay.timelines.values()) {
-    for (const instance of timeline.instances) {
-      if (!instance.open || instance.instanceID === runtime.instanceID) continue;
-      const timestamp = reliableInstanceBoundary(instance.events, instance.boundary);
-      if (timestamp === undefined) continue;
-      const lastEvent = instance.events.at(-1);
-      if (!lastEvent) continue;
-      const eventID = recoveryEventID(
-        instance.instanceID,
-        instance.sessionID,
-        lastEvent.eventID,
-        timestamp,
-      );
-      if (recoveryEventIDs.has(eventID)) continue;
-      const seq = (maxSeqByInstance.get(instance.instanceID) ?? 0) + 1;
-      maxSeqByInstance.set(instance.instanceID, seq);
-      const parentSessionID = lastEvent.parentSessionID;
-      const normalized = normalizeActivityEvent({
-        kind: "lifecycle",
-        state: "stopped",
-        sessionID: instance.sessionID,
-        timestamp,
-        observedAt: timestamp,
-        instanceID: instance.instanceID,
-        seq,
-        eventID,
-        instanceEndedAt: timestamp,
-        lastObservedAt: timestamp,
-        ...(parentSessionID ? { parentSessionID } : {}),
-      });
-      if (normalized?.kind === "lifecycle") recovery.push(normalized);
-    }
+  for (const { lifecycle, lastWork } of streams.values()) {
+    if (!lifecycle.length) continue;
+    const { sessionID, instanceID, executionID } = lifecycle[0];
+    const stream = replayActivity(lifecycle).timelines.get(sessionID)?.instances[0];
+    if (!stream?.open || stream.boundary === undefined) continue;
+    // Work proves progress beyond the lifecycle fallback, not beyond a cutoff.
+    const explicit = lifecycle.some((event) => event.instanceEndedAt !== undefined || event.lastObservedAt !== undefined);
+    const timestamp = explicit || lastWork === undefined ? stream.boundary : Math.max(stream.boundary, lastWork);
+    const lastActive = stream.events.filter((event) => isActiveState(event.state) && event.timestamp <= timestamp).at(-1);
+    if (!lastActive) continue;
+    const eventID = recoveryEventID(lastActive, timestamp);
+    if (recoveryEventIDs.has(eventID)) continue;
+    const seq = (maxSeqByInstance.get(instanceID) ?? 0) + 1;
+    maxSeqByInstance.set(instanceID, seq);
+    // A synthetic stop is not fresh parent evidence: the link may have changed since busy.
+    const normalized = normalizeActivityEvent({
+      kind: "lifecycle",
+      state: "stopped",
+      sessionID,
+      instanceID,
+      executionID,
+      timestamp,
+      observedAt: timestamp,
+      seq,
+      eventID,
+      instanceEndedAt: timestamp,
+      lastObservedAt: timestamp,
+    });
+    if (normalized?.kind === "lifecycle") recovery.push(normalized);
   }
 
   if (recovery.length === 0) return;
@@ -977,25 +987,9 @@ function activityFactKey(event: ActivityEvent): string {
   ]);
 }
 
-function recoveryEventID(
-  instanceID: string,
-  sessionID: string,
-  lastEventID: string,
-  timestamp: number,
-): string {
-  return `${ACTIVITY_EVENT_NAMESPACE}:recovery:${encodeURIComponent(instanceID)}:${encodeURIComponent(sessionID)}:${encodeURIComponent(lastEventID)}:${timestamp}`;
-}
-
-function reliableInstanceBoundary(
-  events: readonly LifecycleActivityEvent[],
-  replayBoundary?: number,
-): number | undefined {
-  const boundary = numberOrUndefined(replayBoundary);
-  if (boundary !== undefined) return boundary;
-  const timestamps = events
-    .map((event) => event.timestamp)
-    .filter((value): value is number => numberOrUndefined(value) !== undefined);
-  return timestamps.length === 0 ? undefined : Math.max(...timestamps);
+function recoveryEventID(active: LifecycleActivityEvent, timestamp: number): string {
+  const identity = [active.instanceID, active.sessionID, active.executionID ?? null, active.eventID, timestamp];
+  return `${ACTIVITY_EVENT_NAMESPACE}:recovery:${createHash("sha256").update(JSON.stringify(identity)).digest("hex")}`;
 }
 
 function rawEventKey(type: string, event: AnyRecord): string {

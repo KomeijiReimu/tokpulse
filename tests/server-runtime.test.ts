@@ -8,7 +8,7 @@ import { server as createServer } from "../src/server.js";
 import { ActivityLedger } from "../src/runs-storage.js";
 import { createTotalsStorage, getExcludedMessageIDs, projectTotalsMeasurementScope } from "../src/totals-storage.js";
 import { filterHistoryRecords } from "../src/storage.js";
-import { replayActivity } from "../src/activity.js";
+import { replayActivity, type ActivityEventInput, type WorkActivityEventInput } from "../src/activity.js";
 import * as fixtureFS from "node:fs/promises";
 const { spyOn } = require("bun:test");
 
@@ -1504,6 +1504,108 @@ test("initializing a new instance recovers old open activity at its last event",
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+async function recoverCrashedRuns(seed: ActivityEventInput[]) {
+  const directory = await mkdtemp(join(tmpdir(), "oc-tps-server-"));
+  const historyPath = join(directory, "history.jsonl");
+  const runsPath = join(directory, "runs.jsonl");
+  try {
+    // No graceful shutdown before recovery: the first server sees an interrupted ledger.
+    await writeFile(runsPath, seed.map((fact) => JSON.stringify(fact)).join("\n") + "\n");
+    const snapshots = [];
+    for (let boot = 0; boot < 4; boot++) {
+      await server({ directory, worktree: directory } as unknown as PluginInput, { historyPath });
+      await closeFixture(directory);
+      snapshots.push(await readRunEvents(runsPath));
+    }
+    const [facts, ...restarts] = snapshots;
+    assert.deepEqual(snapshots.map((events) => events.length), Array(4).fill(facts.length));
+    for (const events of restarts) assert.deepEqual(events, facts);
+    const replay = replayActivity(facts);
+    assert.equal(replay.participants.some((participant) => participant.open), false);
+    const stops = facts.slice(seed.length);
+    for (const fact of stops) {
+      assert.equal(fact.state, "stopped");
+      assert.equal(fact.instanceEndedAt, fact.timestamp);
+      assert.equal(fact.lastObservedAt, fact.timestamp);
+      assert.match(fact.eventID, /^oc-tps:recovery:/);
+      assert.doesNotMatch(fact.eventID, /oc-tps%3Arecovery/);
+    }
+    return { stops, replay };
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test("crash recovery closes a legacy run without an execution ID", async () => {
+  const { stops, replay } = await recoverCrashedRuns([
+    { version: 1, state: "busy", sessionID: "session", timestamp: 1234 },
+    { version: 1, state: "retry", sessionID: "session", timestamp: 1500 },
+  ]);
+  assert.deepEqual(stops.map((event) => [event.executionID, event.timestamp]), [[undefined, 1500]]);
+  assert.equal(replay.rootActiveMilliseconds.session, 266);
+});
+
+const crashedBusy = { version: 2, kind: "lifecycle", sessionID: "s", instanceID: "old", executionID: "x",
+  state: "busy", timestamp: 10, eventID: "busy", seq: 1 } as const;
+function crashedWork(phase: "start" | "end", timestamp: number, seq: number, overrides: Partial<WorkActivityEventInput> = {}): WorkActivityEventInput {
+  return { version: 2, kind: "work", sessionID: "s", instanceID: "old", executionID: "x", phase, timestamp, seq,
+    source: "step", workID: "w", measurementScope: { version: 1, sourceScope: "user", reasons: [] }, ...overrides };
+}
+
+test("crash recovery closes a V2 execution once at its last observed work", async () => {
+  const { stops, replay } = await recoverCrashedRuns([
+    crashedBusy,
+    crashedWork("start", 20, 2),
+    crashedWork("end", 110, 3),
+  ]);
+  assert.deepEqual(stops.map((event) => [event.executionID, event.timestamp, event.seq]), [["x", 110, 4]]);
+  assert.equal(replay.rootActiveMilliseconds.s, 100);
+});
+
+test("crash recovery does not restore a retracted parent from the busy event", async () => {
+  const { stops, replay } = await recoverCrashedRuns([
+    { ...crashedBusy, parentSessionID: "A" },
+    { kind: "parent", sessionID: "s", instanceID: "old", parentSessionID: null, timestamp: 50, seq: 2 },
+    crashedWork("end", 110, 3),
+  ]);
+  assert.equal(replay.parentBySessionID.get("s"), undefined);
+  assert.deepEqual(stops.map((event) => [event.timestamp, event.parentSessionID]), [[110, undefined]]);
+  assert.equal(replay.rootActiveMilliseconds.s, 100);
+});
+
+test("crash recovery isolates executions and epochs despite an old unscoped recovery", async () => {
+  const { stops, replay } = await recoverCrashedRuns([
+    crashedBusy,
+    { ...crashedBusy, executionID: "y", seq: 2 },
+    { ...crashedBusy, executionID: "done", seq: 3, state: "completed", timestamp: 500 },
+    { ...crashedBusy, executionID: undefined, seq: 4, state: "stopped", eventID: "oc-tps:recovery:old:s:busy:10",
+      instanceEndedAt: 10, lastObservedAt: 10 },
+    { ...crashedBusy, instanceID: "next", timestamp: 1000 },
+    crashedWork("start", 1020, 2, { instanceID: "next" }),
+    crashedWork("end", 2000, 5, { sessionID: "other" }),
+  ]);
+  assert.deepEqual(stops.map((event) => [event.instanceID, event.executionID, event.timestamp]).sort(),
+    [["next", "x", 1020], ["old", "x", 10], ["old", "y", 10]]);
+  assert.equal(new Set(stops.map((event) => event.eventID)).size, 3);
+  assert.equal(replay.rootActiveMilliseconds.s, 20);
+});
+
+test("crash recovery honors explicit cutoffs and maintenance filtering", async () => {
+  const { stops, replay } = await recoverCrashedRuns([
+    { ...crashedBusy, instanceEndedAt: 90, lastObservedAt: 60 },
+    crashedWork("end", 110, 2),
+    { ...crashedBusy, executionID: "y", timestamp: 120, instanceEndedAt: 150, lastObservedAt: 180, seq: 3 },
+    { ...crashedBusy, sessionID: "excluded", scope: { version: 1, sourceScope: "magic-session", reasons: [] } },
+    { ...crashedBusy, sessionID: "mixed" },
+    crashedWork("start", 20, 2, { sessionID: "mixed", measurementScope: { version: 1, sourceScope: "magic-message", reasons: [] } }),
+    crashedWork("end", 110, 3, { sessionID: "mixed", measurementScope: { version: 1, sourceScope: "magic-message", reasons: [] } }),
+  ]);
+  assert.deepEqual(stops.map((event) => [event.sessionID, event.executionID, event.timestamp]).sort(),
+    [["mixed", "x", 110], ["s", "x", 60], ["s", "y", 150]]);
+  assert.equal(replay.rootActiveMilliseconds.s, 80);
+  assert.equal(replay.rootActiveMilliseconds.mixed, 10);
 });
 
 test("canonical v2 retry and step failure lifecycle events are recorded", async () => {
