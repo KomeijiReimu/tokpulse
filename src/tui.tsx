@@ -2415,7 +2415,7 @@ export function taskWallTimeForSession(
     const value = tuiActivity(store);
     const root = activityRootSessionID(store, sessionID);
     if (!value.selection.knownRoot(root) && !store.taskRuns.has(root)) return undefined;
-    return tuiActivityTimes(store, root, now).includingMilliseconds;
+    return tuiActivityTimes(store, sessionID, now).includingMilliseconds;
   }
   const rootSessionID = activityRootSessionID(store, sessionID);
   migrateTaskWallRuns(store, rootSessionID);

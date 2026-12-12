@@ -301,6 +301,26 @@ test("V2 missing-location metadata sync has four host requests maximum and bound
   } finally { for (const release of releases) release(); await r.dispose(); }
 });
 
+test("sidebar time includes the selected subtree but not a parent or a still-running sibling", async () => {
+  const f = host(), r = runtime(f);
+  try {
+    for (const [sessionID, parentID] of [["child", "root"], ["leaf", "child"], ["sibling", "root"]]) {
+      f.send("session.metadata.updated", { sessionID, parentID } as any);
+    }
+    for (const [sessionID, start, end] of [["root", 0, 20], ["child", 20, 60], ["leaf", 50, 80]] as const) {
+      f.send("session.execution.started", { sessionID }, start);
+      f.send("session.execution.succeeded", { sessionID }, end);
+    }
+    f.send("session.execution.started", { sessionID: "sibling" }, 80);
+    for (const elapsed of [100, 140]) {
+      assert.equal(taskWallTimeForSession(r.store, "root", f.base + elapsed), elapsed);
+      assert.equal(taskWallTimeForSession(r.store, "child", f.base + elapsed), 60);
+      assert.equal(taskWallTimeForSession(r.store, "leaf", f.base + elapsed), 30);
+      assert.equal(taskWallTimeForSession(r.store, "sibling", f.base + elapsed), elapsed - 80);
+    }
+  } finally { await r.dispose(); }
+});
+
 test("V2 same-millisecond order and transport epochs use shared time without unknown gap or stale terminal closure", async () => {
   const f = host(); const r = runtime(f);
   const now = Date.now;
