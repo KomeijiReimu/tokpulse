@@ -586,7 +586,7 @@ export class TuiReadModel {
       reasons: []
     });
     const previous = own(this.scopes, id);
-    if (next.parentSessionID) this.observeParent(id, {
+    if (next.parentSessionID !== undefined) this.observeParent(id, {
       parent: next.parentSessionID,
       origin: "cache"
     });
@@ -623,7 +623,7 @@ export class TuiReadModel {
         eligible = false;
         break;
       }
-      current = this.parents.has(current) ? this.parents.get(current) ?? undefined : own(this.scopes, current)?.parentSessionID;
+      current = this.parents.has(current) ? this.parents.get(current) ?? undefined : own(this.scopes, current)?.parentSessionID ?? undefined;
     }
     for (const node of path) this.eligibility.set(node, eligible);
     return eligible;

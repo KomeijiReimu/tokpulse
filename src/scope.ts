@@ -12,7 +12,8 @@ export interface CompactScopeEvidence {
   version: 1;
   sourceScope: SourceScope;
   reasons: ScopeReason[];
-  parentSessionID?: string;
+  /** null retracts a known edge; an omitted field leaves ancestry unchanged. */
+  parentSessionID?: string | null;
 }
 export type SessionScopes = Readonly<Record<string, CompactScopeEvidence>>;
 export type ScopeParents = ReadonlyMap<string, string | null | undefined> | Readonly<Record<string, string | null | undefined>>;
@@ -28,7 +29,8 @@ export function coerceScopeEvidence(value: unknown): CompactScopeEvidence | unde
   const raw = object(value);
   if (raw.version !== 1 || !["user", "magic-session", "magic-message", "pending"].includes(raw.sourceScope)) return undefined;
   const reasons = Array.isArray(raw.reasons) ? [...new Set(raw.reasons.slice(0, 64).filter((reason: unknown) => SCOPE_REASONS.includes(reason as ScopeReason)))] as ScopeReason[] : [];
-  return { version: 1, sourceScope: raw.sourceScope, reasons: reasons.slice(0, SCOPE_REASONS.length), ...(typeof raw.parentSessionID === "string" && raw.parentSessionID ? { parentSessionID: raw.parentSessionID } : {}) };
+  return { version: 1, sourceScope: raw.sourceScope, reasons: reasons.slice(0, SCOPE_REASONS.length),
+    ...(raw.parentSessionID === null || (typeof raw.parentSessionID === "string" && raw.parentSessionID) ? { parentSessionID: raw.parentSessionID } : {}) };
 }
 export function classifySessionMetadata(value: unknown): CompactScopeEvidence {
   const raw = object(value);
@@ -58,7 +60,9 @@ export function mergeScopeEvidence(previous: CompactScopeEvidence | undefined, n
   const sourceScope = previous?.sourceScope === "magic-session" || next.sourceScope === "magic-session" ? "magic-session"
     : previous?.sourceScope === "magic-message" || next.sourceScope === "magic-message" ? "magic-message"
     : next.sourceScope === "pending" && previous ? previous.sourceScope : next.sourceScope;
-  return { version: 1, sourceScope, reasons: [...new Set([...(previous?.reasons ?? []), ...next.reasons])].slice(0, SCOPE_REASONS.length), ...(next.parentSessionID ?? previous?.parentSessionID ? { parentSessionID: next.parentSessionID ?? previous?.parentSessionID } : {}) };
+  const parentSessionID = next.parentSessionID === undefined ? previous?.parentSessionID : next.parentSessionID;
+  return { version: 1, sourceScope, reasons: [...new Set([...(previous?.reasons ?? []), ...next.reasons])].slice(0, SCOPE_REASONS.length),
+    ...(parentSessionID !== undefined ? { parentSessionID } : {}) };
 }
 /** Cycle-safe O(depth). Only whole-session exclusion is inherited. */
 export function isSessionScopeExcluded(sessionID: string, scopes: SessionScopes = {}, parents?: ScopeParents): boolean {
@@ -77,6 +81,8 @@ export function isSessionScopeExcluded(sessionID: string, scopes: SessionScopes 
 export function isMeasurementScopeEligible(record: ScopedRecord, scopes: SessionScopes = {}, parents?: ScopeParents): boolean {
   if (record.scope?.sourceScope === "magic-message" || record.scope?.sourceScope === "magic-session") return false;
   if (isSessionScopeExcluded(record.sessionID, scopes, parents)) return false;
+  if (parents instanceof Map ? parents.has(record.sessionID) : parents && Object.hasOwn(parents, record.sessionID)) return true;
+  if (Object.hasOwn(scopes, record.sessionID) && scopes[record.sessionID].parentSessionID !== undefined) return true;
   return !record.parentSessionID || !isSessionScopeExcluded(record.parentSessionID, scopes, parents);
 }
 
@@ -96,7 +102,7 @@ export function collectSessionScopeEvidence(records: readonly ScopedRecord[], sc
 export class ScopeRegistry {
   private positive: Record<string, CompactScopeEvidence> = Object.create(null);
   private transient = new Map<string, CompactScopeEvidence>();
-  private parents = new Map<string, string | undefined>();
+  private parents = new Map<string, string | null>();
   revision = 0;
   constructor(scopes: SessionScopes = {}, private readonly transientLimit = 2048) {
     for (const [id, raw] of Object.entries(scopes)) {
@@ -106,12 +112,11 @@ export class ScopeRegistry {
   }
   observeSessionMetadata(sessionID: string, metadata: unknown): CompactScopeEvidence {
     const raw = object(metadata);
-    if (Object.prototype.hasOwnProperty.call(raw, "parentID") || Object.prototype.hasOwnProperty.call(raw, "parentSessionID")) {
-      const parent = raw.parentID ?? raw.parentSessionID;
-      const nextParent = typeof parent === "string" && parent ? parent : undefined;
-      if (!this.parents.has(sessionID) || this.parents.get(sessionID) !== nextParent) { this.parents.set(sessionID, nextParent); this.revision++; }
+    const proof = classifySessionMetadata(raw);
+    if (!proof.parentSessionID && this.parents.has(sessionID) && (raw.parentID === null || raw.parentSessionID === null)) {
+      proof.parentSessionID = null;
     }
-    return this.observe(sessionID, classifySessionMetadata(metadata));
+    return this.observe(sessionID, proof);
   }
   observeMessageMetadata(sessionID: string, metadata: unknown): CompactScopeEvidence {
     const proof = classifyMessageMetadata(metadata);
@@ -136,15 +141,14 @@ export class ScopeRegistry {
   getPersistentEvidence(sessionID: string): CompactScopeEvidence | undefined {
     const proof = this.positive[sessionID];
     const parent = this.parents.get(sessionID);
-    return parent ? { ...(proof ? coerceScopeEvidence(proof)! : evidence("pending", "parent-link")), parentSessionID: parent }
+    return parent !== undefined ? { ...(proof ? coerceScopeEvidence(proof)! : evidence("pending", "parent-link")), parentSessionID: parent }
       : proof ? coerceScopeEvidence(proof) : undefined;
   }
   serialize(): Record<string, CompactScopeEvidence> {
     const result: Record<string, CompactScopeEvidence> = Object.create(null);
     for (const [id, proof] of Object.entries(this.positive)) result[id] = coerceScopeEvidence(proof)!;
     for (const [id, parent] of this.parents) {
-      if (parent) result[id] = { ...(result[id] ?? evidence("pending", "parent-link")), parentSessionID: parent };
-      else if (result[id]) delete result[id].parentSessionID;
+      result[id] = { ...(result[id] ?? evidence("pending", "parent-link")), parentSessionID: parent };
     }
     return result;
   }
@@ -153,7 +157,7 @@ export class ScopeRegistry {
     if (!id) throw new TypeError("sessionID must be non-empty");
     const previous = this.direct(id);
     const merged = mergeScopeEvidence(previous, proof);
-    if (proof.parentSessionID && !this.parents.has(id)) this.parents.set(id, proof.parentSessionID);
+    if (proof.parentSessionID !== undefined) this.parents.set(id, proof.parentSessionID);
     if (merged.sourceScope === "magic-session") { this.positive[id] = merged; this.transient.delete(id); }
     else {
       this.transient.delete(id); this.transient.set(id, merged);

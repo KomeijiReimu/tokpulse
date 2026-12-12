@@ -84,7 +84,7 @@ export function createV2EventAdapter() {
       const sessionMetadata = () => emit("session.updated", { sessionID, info: { id: sessionID,
         agent: data.agent, title: data.title,
         ...(Object.prototype.hasOwnProperty.call(data, "parentID") || Object.prototype.hasOwnProperty.call(data, "parentSessionID")
-          ? { parentID: data.parentID ?? data.parentSessionID } : {}),
+          ? { parentID: data.parentID !== undefined ? data.parentID : data.parentSessionID } : {}),
         metadata: { magic_context: data.metadata?.magic_context, role: data.metadata?.role } } });
       const partial = () => {
         let execution = current.get(sessionID);

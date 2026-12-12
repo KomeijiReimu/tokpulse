@@ -24,7 +24,7 @@ export function coerceScopeEvidence(value) {
     version: 1,
     sourceScope: raw.sourceScope,
     reasons: reasons.slice(0, SCOPE_REASONS.length),
-    ...(typeof raw.parentSessionID === "string" && raw.parentSessionID ? {
+    ...(raw.parentSessionID === null || typeof raw.parentSessionID === "string" && raw.parentSessionID ? {
       parentSessionID: raw.parentSessionID
     } : {})
   };
@@ -55,12 +55,13 @@ export function classifyMessageMetadata(value) {
 }
 export function mergeScopeEvidence(previous, next) {
   const sourceScope = previous?.sourceScope === "magic-session" || next.sourceScope === "magic-session" ? "magic-session" : previous?.sourceScope === "magic-message" || next.sourceScope === "magic-message" ? "magic-message" : next.sourceScope === "pending" && previous ? previous.sourceScope : next.sourceScope;
+  const parentSessionID = next.parentSessionID === undefined ? previous?.parentSessionID : next.parentSessionID;
   return {
     version: 1,
     sourceScope,
     reasons: [...new Set([...(previous?.reasons ?? []), ...next.reasons])].slice(0, SCOPE_REASONS.length),
-    ...(next.parentSessionID ?? previous?.parentSessionID ? {
-      parentSessionID: next.parentSessionID ?? previous?.parentSessionID
+    ...(parentSessionID !== undefined ? {
+      parentSessionID
     } : {})
   };
 }
@@ -81,6 +82,8 @@ export function isSessionScopeExcluded(sessionID, scopes = {}, parents) {
 export function isMeasurementScopeEligible(record, scopes = {}, parents) {
   if (record.scope?.sourceScope === "magic-message" || record.scope?.sourceScope === "magic-session") return false;
   if (isSessionScopeExcluded(record.sessionID, scopes, parents)) return false;
+  if (parents instanceof Map ? parents.has(record.sessionID) : parents && Object.hasOwn(parents, record.sessionID)) return true;
+  if (Object.hasOwn(scopes, record.sessionID) && scopes[record.sessionID].parentSessionID !== undefined) return true;
   return !record.parentSessionID || !isSessionScopeExcluded(record.parentSessionID, scopes, parents);
 }
 
@@ -111,15 +114,11 @@ export class ScopeRegistry {
   }
   observeSessionMetadata(sessionID, metadata) {
     const raw = object(metadata);
-    if (Object.prototype.hasOwnProperty.call(raw, "parentID") || Object.prototype.hasOwnProperty.call(raw, "parentSessionID")) {
-      const parent = raw.parentID ?? raw.parentSessionID;
-      const nextParent = typeof parent === "string" && parent ? parent : undefined;
-      if (!this.parents.has(sessionID) || this.parents.get(sessionID) !== nextParent) {
-        this.parents.set(sessionID, nextParent);
-        this.revision++;
-      }
+    const proof = classifySessionMetadata(raw);
+    if (!proof.parentSessionID && this.parents.has(sessionID) && (raw.parentID === null || raw.parentSessionID === null)) {
+      proof.parentSessionID = null;
     }
-    return this.observe(sessionID, classifySessionMetadata(metadata));
+    return this.observe(sessionID, proof);
   }
   observeMessageMetadata(sessionID, metadata) {
     const proof = classifyMessageMetadata(metadata);
@@ -147,7 +146,7 @@ export class ScopeRegistry {
   getPersistentEvidence(sessionID) {
     const proof = this.positive[sessionID];
     const parent = this.parents.get(sessionID);
-    return parent ? {
+    return parent !== undefined ? {
       ...(proof ? coerceScopeEvidence(proof) : evidence("pending", "parent-link")),
       parentSessionID: parent
     } : proof ? coerceScopeEvidence(proof) : undefined;
@@ -156,10 +155,10 @@ export class ScopeRegistry {
     const result = Object.create(null);
     for (const [id, proof] of Object.entries(this.positive)) result[id] = coerceScopeEvidence(proof);
     for (const [id, parent] of this.parents) {
-      if (parent) result[id] = {
+      result[id] = {
         ...(result[id] ?? evidence("pending", "parent-link")),
         parentSessionID: parent
-      };else if (result[id]) delete result[id].parentSessionID;
+      };
     }
     return result;
   }
@@ -170,7 +169,7 @@ export class ScopeRegistry {
     if (!id) throw new TypeError("sessionID must be non-empty");
     const previous = this.direct(id);
     const merged = mergeScopeEvidence(previous, proof);
-    if (proof.parentSessionID && !this.parents.has(id)) this.parents.set(id, proof.parentSessionID);
+    if (proof.parentSessionID !== undefined) this.parents.set(id, proof.parentSessionID);
     if (merged.sourceScope === "magic-session") {
       this.positive[id] = merged;
       this.transient.delete(id);

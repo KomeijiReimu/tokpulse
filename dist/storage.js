@@ -9,7 +9,9 @@ import { coerceScopeEvidence, collectSessionScopeEvidence, isMeasurementScopeEli
 export function filterHistoryRecords(records, sessionScopes = {}, parents, excludedMessageIDs) {
   sessionScopes = collectSessionScopeEvidence(records, sessionScopes);
   const links = new Map();
-  for (const record of records) if (record.parentSessionID) links.set(record.sessionID, record.parentSessionID);
+  for (const record of records) if (record.parentSessionID && sessionScopes[record.sessionID]?.parentSessionID === undefined) {
+    links.set(record.sessionID, record.parentSessionID);
+  }
   if (parents instanceof Map) for (const [id, parent] of parents) links.set(id, parent);else if (parents) for (const [id, parent] of Object.entries(parents)) links.set(id, parent);
   const eligible = new Map();
   return records.filter(record => {

@@ -236,7 +236,7 @@ function cachedSessionEligible(id, scopes, parents, cache) {
       eligible = false;
       break;
     }
-    current = parents.has(current) ? parents.get(current) : proof?.parentSessionID;
+    current = parents.has(current) ? parents.get(current) : proof?.parentSessionID ?? undefined;
   }
   for (const item of path) cache.set(item, eligible);
   return eligible;
@@ -1056,7 +1056,7 @@ export function createActivityProjector(initial = []) {
   };
   const resolvedParent = id => {
     if (parentContext.has(id)) return parentContext.get(id) || undefined;
-    return factParents.has(id) ? factParents.get(id) : scopes[id]?.parentSessionID;
+    return factParents.has(id) ? factParents.get(id) : scopes[id]?.parentSessionID ?? undefined;
   };
   const touch = item => {
     item.revision++;
@@ -1402,7 +1402,7 @@ export function createActivityProjector(initial = []) {
     const proof = factScopes[id] ?? (scopeChange ? scopeChange.value : scopeContext[id]);
     const hasParent = parentChange ? parentChange.value !== undefined : parentContext.has(id);
     const parentValue = parentChange ? parentChange.value : parentContext.get(id);
-    const parent = hasParent ? parentValue || undefined : factParents.has(id) ? factParents.get(id) : proof?.parentSessionID;
+    const parent = hasParent ? parentValue || undefined : factParents.has(id) ? factParents.get(id) : proof?.parentSessionID ?? undefined;
     const changed = node(id).parent !== parent || scopes[id]?.sourceScope === "magic-session" !== (proof?.sourceScope === "magic-session");
     const apply = () => {
       if (parentChange) {
@@ -1596,7 +1596,7 @@ export function createActivityProjector(initial = []) {
         const parentFact = event.kind === "parent" || event.parentSessionID !== undefined;
         const hiddenFact = event.scope?.sourceScope === "magic-session";
         const prospectiveScope = hiddenFact ? event.scope : scopes[event.sessionID];
-        const nextParent = parentContext.has(event.sessionID) ? parentContext.get(event.sessionID) || undefined : parentFact ? event.parentSessionID : factParents.has(event.sessionID) ? factParents.get(event.sessionID) : prospectiveScope?.parentSessionID;
+        const nextParent = parentContext.has(event.sessionID) ? parentContext.get(event.sessionID) || undefined : parentFact ? event.parentSessionID : factParents.has(event.sessionID) ? factParents.get(event.sessionID) : prospectiveScope?.parentSessionID ?? undefined;
         const applyMetadata = () => {
           if (hiddenFact) {
             factScopes[event.sessionID] = event.scope;

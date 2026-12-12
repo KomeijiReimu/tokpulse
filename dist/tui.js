@@ -1564,8 +1564,8 @@ function sessionParentFromEvent(type, properties, event) {
   const normalizedType = type.toLowerCase();
   const sources = [properties, event, asRecord(properties.info), asRecord(properties.message), asRecord(properties.session), asRecord(properties.event), asRecord(event.info), asRecord(event.session), asRecord(event.event)];
   for (const source of sources) if (source && (Object.hasOwn(source, "parentSessionID") || Object.hasOwn(source, "parentSessionId"))) {
-    const value = source.parentSessionID ?? source.parentSessionId;
-    if (value === null || value === undefined || value === "") return null;
+    const value = source.parentSessionID !== undefined ? source.parentSessionID : source.parentSessionId;
+    if (value === null || value === "") return null;
   }
   const explicit = readStringFrom(sources, ["parentSessionID", "parentSessionId"]);
   if (explicit) return explicit;
@@ -1577,7 +1577,7 @@ function sessionParentFromEvent(type, properties, event) {
       if (source) sessionEntitySources.push(source);
     }
   }
-  for (const source of sessionEntitySources) if (Object.hasOwn(source, "parentID") && (source.parentID === null || source.parentID === undefined || source.parentID === "")) return null;
+  for (const source of sessionEntitySources) if (Object.hasOwn(source, "parentID") && (source.parentID === null || source.parentID === "")) return null;
   return readStringFrom(sessionEntitySources, ["parentID", "parent.id"]);
 }
 export function cacheSessionParentFromEvent(store, input) {

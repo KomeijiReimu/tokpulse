@@ -484,7 +484,7 @@ function cachedSessionEligible(id: string, scopes: SessionScopes, parents: Reado
     seen.add(current); path.push(current);
     const proof: CompactScopeEvidence | undefined = Object.prototype.hasOwnProperty.call(scopes, current) ? scopes[current] : undefined;
     if (proof?.sourceScope === "magic-session") { eligible = false; break; }
-    current = parents.has(current) ? parents.get(current) : proof?.parentSessionID;
+    current = parents.has(current) ? parents.get(current) : proof?.parentSessionID ?? undefined;
   }
   for (const item of path) cache.set(item, eligible);
   return eligible;
@@ -1205,7 +1205,7 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
   };
   const resolvedParent = (id: string): string | undefined => {
     if (parentContext.has(id)) return parentContext.get(id) || undefined;
-    return factParents.has(id) ? factParents.get(id) : scopes[id]?.parentSessionID;
+    return factParents.has(id) ? factParents.get(id) : scopes[id]?.parentSessionID ?? undefined;
   };
   const touch = (item: ProjectionNode): void => { item.revision++; };
   const descendants = (id: string): ProjectionNode[] => {
@@ -1417,7 +1417,7 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
     const proof = factScopes[id] ?? (scopeChange ? scopeChange.value : scopeContext[id]);
     const hasParent = parentChange ? parentChange.value !== undefined : parentContext.has(id);
     const parentValue = parentChange ? parentChange.value : parentContext.get(id);
-    const parent = hasParent ? parentValue || undefined : factParents.has(id) ? factParents.get(id) : proof?.parentSessionID;
+    const parent = hasParent ? parentValue || undefined : factParents.has(id) ? factParents.get(id) : proof?.parentSessionID ?? undefined;
     const changed = node(id).parent !== parent || (scopes[id]?.sourceScope === "magic-session") !== (proof?.sourceScope === "magic-session");
     const apply = () => {
       if (parentChange) { if (parentChange.value === undefined) parentContext.delete(id); else parentContext.set(id, parentChange.value); }
@@ -1548,7 +1548,7 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
         const hiddenFact = event.scope?.sourceScope === "magic-session";
         const prospectiveScope = hiddenFact ? event.scope : scopes[event.sessionID];
         const nextParent = parentContext.has(event.sessionID) ? parentContext.get(event.sessionID) || undefined
-          : parentFact ? event.parentSessionID : factParents.has(event.sessionID) ? factParents.get(event.sessionID) : prospectiveScope?.parentSessionID;
+          : parentFact ? event.parentSessionID : factParents.has(event.sessionID) ? factParents.get(event.sessionID) : prospectiveScope?.parentSessionID ?? undefined;
         const applyMetadata = () => {
           if (hiddenFact) { factScopes[event.sessionID] = event.scope!; scopes[event.sessionID] = event.scope!; }
           if (parentFact) factParents.set(event.sessionID, event.parentSessionID);

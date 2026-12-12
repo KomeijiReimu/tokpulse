@@ -2,6 +2,7 @@ import type { TuiPluginApi } from "@opencode-ai/plugin/tui";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { TokenCounts } from "../src/core.js";
+import { createV2EventAdapter } from "../src/v2-server.js";
 import {
   buildSessionDetailsTree, cacheSessionParentFromEvent, createRuntimeStore,
   handleSessionLifecycle, selectSessionDetails,
@@ -47,6 +48,23 @@ test("message parentID is not treated as a session parent", () => {
   }), false);
   assert.equal(store.sessionParents.has("child"), false);
   store.disposeSignals();
+});
+
+test("a partial V2 metadata update preserves the live parent; null explicitly detaches it", () => {
+  const store = createRuntimeStore(10);
+  const adapter = createV2EventAdapter();
+  const update = (seq: number, parentID: string | null | undefined) => {
+    const [event] = adapter.events({ type: "session.metadata.updated", id: `update-${seq}`, created: seq,
+      durable: { seq }, data: { sessionID: "child", parentID } });
+    cacheSessionParentFromEvent(store, { ...event, sourceEpoch: "bridge" });
+  };
+  try {
+    update(1, "root");
+    update(2, undefined);
+    assert.equal(store.sessionParents.get("child"), "root");
+    update(3, null);
+    assert.equal(store.sessionParents.get("child"), null);
+  } finally { store.disposeSignals(); }
 });
 
 test("details tree traverses empty intermediate parents, visits cycles once and handles empty/no-child scopes", () => {

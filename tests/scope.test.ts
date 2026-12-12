@@ -78,6 +78,23 @@ test("late verified session identity is sticky, inherited cycle-safely and seria
   assert.equal(isSessionScopeExcluded("a", { b: classifySessionMetadata({ id: "b", agent: "dreamer" }) }, cycle), true);
 });
 
+test("explicit detach removes inherited exclusion but not a session's own maintenance identity", () => {
+  const registry = createScopeRegistry();
+  registry.observeSessionMetadata("hidden", { agent: "historian" });
+  registry.observeSessionMetadata("child", { parentID: "hidden" });
+  registry.observeSessionMetadata("child", { parentID: undefined, title: "Renamed" });
+  assert.equal(registry.isExcluded("child"), true);
+  registry.observeSessionMetadata("child", { parentID: null });
+  registry.observeSessionMetadata("own", { agent: "dreamer", parentID: "hidden" });
+  registry.observeSessionMetadata("own", { parentSessionID: null });
+  for (const state of [registry, createScopeRegistry(registry.serialize())]) {
+    assert.ok(!state.getEvidence("child")?.parentSessionID);
+    assert.equal(state.isExcluded("child"), false);
+    assert.ok(!state.getPersistentEvidence("own")?.parentSessionID);
+    assert.equal(state.isExcluded("own"), true);
+  }
+});
+
 test("absent or failed/404 metadata never drops a normal user; transient cache is bounded", () => {
   const registry = createScopeRegistry({}, 2);
   registry.observeSessionMetadata("user", { agent: "build" });

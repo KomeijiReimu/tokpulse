@@ -113,7 +113,7 @@ function compactSessionMetadata(session: AnyRecord): AnyRecord {
   const metadata = asRecord(session.metadata);
   return { id: session.id,
     ...(Object.prototype.hasOwnProperty.call(session, "parentID") || Object.prototype.hasOwnProperty.call(session, "parentSessionID")
-      ? { parentID: session.parentID ?? session.parentSessionID } : {}),
+      ? { parentID: session.parentID !== undefined ? session.parentID : session.parentSessionID } : {}),
     agent: session.agent, title: session.title, location: { directory: session.location?.directory },
     metadata: { magic_context: metadata?.magic_context, role: metadata?.role },
     time: { idle: session.time?.idle }, outcome: session.outcome };
@@ -653,13 +653,13 @@ export const server: Plugin = async (input: PluginInput, pluginOptions?: PluginO
           const sessionAgent = normalizeAgentName(session.agent);
           await source.enqueue(async () => {
             if ((source.metadataGeneration.get(sessionID) ?? 0) !== generation) return;
-            source.scopes.observeSessionMetadata(sessionID, session);
+            const { parentSessionID: parent } = source.scopes.observeSessionMetadata(sessionID, session);
             discardExcludedPersistence(source);
-            const parent = source.scopes.getEvidence(sessionID)?.parentSessionID;
-            if (parent) {
-              parentSessionCache.set(sessionID, parent);
+            if (parent || (parent === null && parentSessionCache.has(sessionID))) {
+              if (parent) parentSessionCache.set(sessionID, parent);
+              else parentSessionCache.delete(sessionID);
               await safeRecordParentFact(activity, "session.metadata.resolved", sessionID, parent, arrivedAt, {}, {});
-              source.requestMetadata(parent, true, true);
+              if (parent) source.requestMetadata(parent, true, true);
               // Late ancestry is a separate canonical fact in sessionScopes
               // and runs. Do not forge a newer completion to rewrite history.
             }
@@ -1092,7 +1092,7 @@ function prepareParentActivityEvent(
   runtime: ActivityRuntime,
   type: string,
   sessionID: string,
-  parentSessionID: string,
+  parentSessionID: string | null,
   timestamp: number,
   properties: AnyRecord,
   event: AnyRecord,
@@ -1185,12 +1185,12 @@ async function safeRecordParentFact(
   runtime: ActivityRuntime,
   type: string,
   sessionID: string,
-  parentSessionID: string | undefined,
+  parentSessionID: string | null | undefined,
   timestamp: number,
   properties: AnyRecord,
   event: AnyRecord,
 ): Promise<void> {
-  if (!parentSessionID || parentSessionID === sessionID) return;
+  if (parentSessionID === undefined || parentSessionID === sessionID) return;
   try {
     const parentEvent = prepareParentActivityEvent(
       runtime,
@@ -1641,6 +1641,10 @@ async function handleEvent(
       }
       scopeChanged = source.scopes.revision !== before;
       if (scopeChanged) {
+        if (parentSessionCache.has(sessionID) && source.scopes.getPersistentEvidence(sessionID)?.parentSessionID === null) {
+          parentSessionCache.delete(sessionID);
+          await safeRecordParentFact(activity, type, sessionID, null, explicitEventTimestamp(event, properties) ?? receivedAt, properties, event);
+        }
         source.metadataGeneration.set(sessionID, (source.metadataGeneration.get(sessionID) ?? 0) + 1);
         source.scopeDirty.add(sessionID);
       }

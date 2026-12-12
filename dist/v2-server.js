@@ -107,7 +107,7 @@ export function createV2EventAdapter() {
           agent: data.agent,
           title: data.title,
           ...(Object.prototype.hasOwnProperty.call(data, "parentID") || Object.prototype.hasOwnProperty.call(data, "parentSessionID") ? {
-            parentID: data.parentID ?? data.parentSessionID
+            parentID: data.parentID !== undefined ? data.parentID : data.parentSessionID
           } : {}),
           metadata: {
             magic_context: data.metadata?.magic_context,

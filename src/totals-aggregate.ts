@@ -105,7 +105,7 @@ export function createTotalsRollupIndex(
     counts.scopeEntries++;
     const item = ensure(id), proof = sessionScopes[id];
     item.magic = !!id && proof?.sourceScope === "magic-session";
-    item.proofParent = proof?.parentSessionID;
+    item.proofParent = proof?.parentSessionID ?? undefined;
     if (!item.explicit && item.proofParent) ensure(item.proofParent);
   }
   for (const item of nodes.values()) {

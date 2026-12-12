@@ -20,6 +20,17 @@ import { acquireWriterLease, prepareLedgerPaths } from "../src/persistence.js";
 import { classifyMessageMetadata, createScopeRegistry } from "../src/scope.js";
 
 
+test("a corrected parent takes precedence over old links in immutable history", () => {
+  const records = [historyRecord("child", { sessionID: "child", parentSessionID: "hidden" })];
+  const registry = createScopeRegistry();
+  registry.observeSessionMetadata("hidden", { agent: "historian" });
+  registry.observeSessionMetadata("child", { parentID: "hidden" });
+  assert.deepEqual(filterHistoryRecords(records, registry.serialize()), []);
+  registry.observeSessionMetadata("child", { parentID: null });
+  assert.deepEqual(filterHistoryRecords(records, registry.serialize()), records);
+  assert.deepEqual(filterHistoryRecords(records, registry.serialize(), { child: "hidden" }), []);
+});
+
 test("late session scope projects old history without destroying raw records or normal users", async (context) => {
   const directory = await makeTestDirectory(context);
   const path = join(directory, "history.jsonl");

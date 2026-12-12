@@ -105,6 +105,29 @@ test("a failed recovery reports unconfirmed usage and retries it on control traf
   });
 });
 
+test("an explicit root correction survives completion, restart, and activity replay", async () => {
+  await backendCase(async ({ path, send, restart }) => {
+    const update = (info: object, timestamp: number) => send({ type: "session.updated", timestamp,
+      properties: { info: { id: "s", ...info } } });
+    await update({ parentID: "before" }, 1);
+    await update({ title: "Renamed" }, 2);
+    await send(completionFact("child", 1, 0, 3, 4));
+    assert.equal((await readRecords(path))[0].parentSessionID, "before");
+    await update({ parentID: null }, 5);
+    await send(completionFact("root", 2, 0, 6, 7));
+    assert.equal((await readRecords(path))[1].parentSessionID, undefined);
+    await restart();
+    await send(completionFact("reopened", 3, 0, 8, 9));
+    assert.equal((await readRecords(path))[2].parentSessionID, undefined);
+    assert.ok(!(await readTotals(path)).sessionScopes?.s?.parentSessionID);
+    const runs = new ActivityLedger(join(dirname(path), "runs.jsonl"));
+    assert.equal(replayActivity(await runs.read()).parentBySessionID.get("s"), undefined);
+    await update({ parentID: "after" }, 10);
+    assert.equal((await readTotals(path)).sessionScopes.s.parentSessionID, "after");
+    assert.equal(replayActivity(await runs.read()).parentBySessionID.get("s"), "after");
+  });
+});
+
 test("ending one tool cannot delete another session, execution or step", async () => {
   await backendCase(async ({ send, stats }) => {
     const owners = [["a", "e1", "m1"], ["b", "e1", "m1"], ["a", "e2", "m1"], ["a", "e1", "m2"]];

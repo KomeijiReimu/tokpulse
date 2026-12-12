@@ -382,7 +382,7 @@ export class TuiReadModel {
     const next = mergeScopeEvidence(own(this.canonicalScopes, id), this.store.sourceScopes.getPersistentEvidence(id)
       ?? own(this.canonicalScopes, id) ?? { version: 1, sourceScope: "pending", reasons: [] });
     const previous = own(this.scopes, id);
-    if (next.parentSessionID) this.observeParent(id, { parent: next.parentSessionID, origin: "cache" });
+    if (next.parentSessionID !== undefined) this.observeParent(id, { parent: next.parentSessionID, origin: "cache" });
     if (!previous && next.sourceScope === "pending" && !next.parentSessionID) return;
     if (JSON.stringify(next) === JSON.stringify(previous)) return;
     this.scopes[id] = next;
@@ -401,7 +401,7 @@ export class TuiReadModel {
       if (seen.has(current)) break;
       seen.add(current); path.push(current); this.counters.parentVisits++;
       if (own(this.scopes, current)?.sourceScope === "magic-session") { eligible = false; break; }
-      current = this.parents.has(current) ? this.parents.get(current) ?? undefined : own(this.scopes, current)?.parentSessionID;
+      current = this.parents.has(current) ? this.parents.get(current) ?? undefined : own(this.scopes, current)?.parentSessionID ?? undefined;
     }
     for (const node of path) this.eligibility.set(node, eligible);
     return eligible;
