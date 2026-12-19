@@ -4311,7 +4311,7 @@ function CompactQuota(props: { provider: QuotaProvider; theme: TuiPluginApi["the
   else if (provider.loading) notes.push("Checking");
   else if (!rows.length) notes.push("Not reported");
   const theme = props.theme.current;
-  if (!selected.some((row) => row.percentRemaining !== undefined)) return <text fg={theme.secondary} wrapMode="word" flexShrink={0}>
+  if (!selected.some((row) => row.percentRemaining !== undefined || row.resetAt !== undefined)) return <text fg={theme.secondary} wrapMode="word" flexShrink={0}>
     {wrapMetricFields([...heading, ...selected.map((row) => `${row.label}: ${row.value}`), ...notes], props.width)}
   </text>;
   return <>
@@ -4326,7 +4326,7 @@ const quotaTime = new Intl.DateTimeFormat("en-US", {
 }).format;
 
 /** Measure the actual account column, including when it sits inside a scrolling dialog. */
-function QuotaReadings(props: { theme: TuiPluginApi["theme"]; rows: QuotaRow[]; showResets?: boolean }): JSX.Element {
+function QuotaReadings(props: { theme: TuiPluginApi["theme"]; rows: QuotaRow[] }): JSX.Element {
   const theme = props.theme.current;
   // Start in the compact, stacked layout until the first native layout pass.
   const [width, setWidth] = createSignal(16);
@@ -4346,7 +4346,7 @@ function QuotaReadings(props: { theme: TuiPluginApi["theme"]; rows: QuotaRow[]; 
   return <box width="100%" flexDirection="column" flexShrink={0} onSizeChange={function () { setWidth(this.width); }}>
     {readings.map(({ row, reading, details }) => {
       const percent = row.percentRemaining;
-      const reset = props.showResets && row.resetAt !== undefined && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>{`Resets ${quotaTime(row.resetAt)}`}</text>;
+      const reset = row.resetAt !== undefined && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>{`Resets ${quotaTime(row.resetAt)}`}</text>;
       if (percent === undefined) return <>
         <text fg={theme.text} wrapMode="word" flexShrink={0}>{row.label}: <b>{row.value}</b></text>
         {reset}
@@ -4387,7 +4387,7 @@ function QuotaProviderRows(props: { theme: TuiPluginApi["theme"]; provider: Quot
       </text>}
       {account.error && <text fg={theme.info} wrapMode="word" flexShrink={0}>{`Check failed: ${account.error}`}</text>}
       {!account.rows.length && !account.error && !p.loading && !p.error && <text fg={theme.textMuted} wrapMode="word" flexShrink={0}>No quota reported</text>}
-      <QuotaReadings theme={props.theme} rows={account.rows} showResets />
+      <QuotaReadings theme={props.theme} rows={account.rows} />
     </box>)}
   </box>;
 }

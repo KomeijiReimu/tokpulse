@@ -605,7 +605,8 @@ test("connected quota follows time in compact mode and every child in expanded m
         assert.ok(rendered.captureCharFrame().includes(field), `${width} columns: compact ${field} remains a whole field`);
       }
       assert.doesNotMatch(compact.split("Quota:Credits")[0], /Lastknown|Checkfailed/);
-      assert.doesNotMatch(compact, /Plan|Personal|Resets/);
+      assert.ok(compact.includes(`5h:81%leftResetsDec2,2026,13:00${zone}Weekly:62%left`));
+      assert.doesNotMatch(compact, /Plan|Personal|Checked/);
       ui.togglePulse(store);
       const expanded = await frame();
       assert.match(expanded, /CHILDAGENTS.*anthropic\/claude.*QUOTA.*Codex.*Personal.*Daily:3%left.*Team\(active\).*5h:81%left.*Resets.*Weekly:62%leftPlan:Pro/);
@@ -620,7 +621,9 @@ test("connected quota follows time in compact mode and every child in expanded m
     }
     const codex = data.providers[0];
     publish({ providers: [{ ...codex, accounts: codex.accounts.map((account, i) => ({ ...account, active: i === 0 })) }] });
-    assert.match(await frame(), /Quota:Codex.*Personal.*Daily:3%left.*Lastknown.*Checkfailed/);
+    const switched = await frame();
+    assert.match(switched, /Quota:Codex.*Personal.*Daily:3%left.*Lastknown.*Checkfailed/);
+    assert.doesNotMatch(switched, /Resets/);
     assert.equal(starts, 1, "expansion, clock and snapshot updates must not restart polling");
     ui.cacheSessionParentFromEvent(store, { type: "session.updated", properties: { info: { id: "root", agent: "historian" } } });
     store.bump(); assert.doesNotMatch(await frame(), /Quota|TokenPulse/);
@@ -631,8 +634,8 @@ test("connected quota follows time in compact mode and every child in expanded m
 test("native remaining bars keep exact readings, align windows and reflow at 20 and 32 columns on every quota surface", async () => {
   const ui = await uiPromise!;
   const rows = [
-    { label: "5h", value: "0% left", percentRemaining: 0 },
-    { label: "Weekly", value: "25% left · 75 calls / 100 calls · 25 calls left", percentRemaining: 25, resetAt: Date.UTC(2026, 11, 2) },
+    { label: "5h", value: "0% left", percentRemaining: 0, resetAt: +new Date(2026, 11, 22, 9, 51) },
+    { label: "Weekly", value: "25% left · 75 calls / 100 calls · 25 calls left", percentRemaining: 25, resetAt: +new Date(2026, 11, 27, 15, 30) },
     { label: "Daily", value: "100% left", percentRemaining: 100 },
     { label: "Balance", value: "0 USD" }, { label: "Status", value: "Eligible for 90% discount" },
   ].map((row) => ({ ...row, summary: true }));
@@ -676,7 +679,9 @@ test("native remaining bars keep exact readings, align windows and reflow at 20 
         const text = frame.replace(/\s/g, "");
         assert.match(text, /75calls\/100calls·?25callsleft/);
         assert.match(text, /Balance:0USD.*Status:Eligiblefor90%discount/);
-        assert.equal(text.includes("Resets"), surface !== "folded");
+        assert.match(text, /0%leftResetsDec22,2026,09:51GMT.*Weekly:/);
+        assert.match(text, /25callsleftResetsDec27,2026,15:30GMT.*Daily:/);
+        assert.equal(text.match(/Resets/g)?.length, 2);
         assert.doesNotMatch(frame.slice(frame.indexOf("Meter")), /…|\.\.\./);
       }
       assert.equal(reads, beforeReads, "resizing uses cached readings");

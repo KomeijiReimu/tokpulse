@@ -3659,7 +3659,7 @@ function CompactQuota(props) {
   if (provider.stale || account?.stale) notes.push("Last known");
   if (provider.error || account?.error) notes.push("Check failed");else if (provider.accounts.some(item => item !== account && item.stale)) notes.push("Other account stale");else if (provider.accounts.some(item => item.error)) notes.push("Account unavailable");else if (provider.loading) notes.push("Checking");else if (!rows.length) notes.push("Not reported");
   const theme = props.theme.current;
-  if (!selected.some(row => row.percentRemaining !== undefined)) return (() => {
+  if (!selected.some(row => row.percentRemaining !== undefined || row.resetAt !== undefined)) return (() => {
     var _el$53 = _$createElement("text");
     _$setProp(_el$53, "wrapMode", "word");
     _$setProp(_el$53, "flexShrink", 0);
@@ -3742,7 +3742,7 @@ function QuotaReadings(props) {
       details
     }) => {
       const percent = row.percentRemaining;
-      const reset = props.showResets && row.resetAt !== undefined && (() => {
+      const reset = row.resetAt !== undefined && (() => {
         var _el$58 = _$createElement("text");
         _$setProp(_el$58, "wrapMode", "word");
         _$setProp(_el$58, "flexShrink", 0);
@@ -3941,8 +3941,7 @@ function QuotaProviderRows(props) {
         },
         get rows() {
           return account.rows;
-        },
-        showResets: true
+        }
       }), null);
       _$effect(_$p => _$setProp(_el$79, "fg", theme.secondary, _$p));
       return _el$78;
