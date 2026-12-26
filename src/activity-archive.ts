@@ -5,9 +5,18 @@ import type { ActivityEvent } from "./activity.js";
 // and copies of a fact have their own identities and cannot inherit its slot.
 const slot = Symbol("activity archive");
 const pageSize = 256;
-type Page = { values?: ActivityEvent[]; bytes?: Buffer; cache: Cache };
+type Page = { values?: ActivityEvent[]; bytes?: Uint8Array; cache: Cache };
 type Decoded = { page: Page; values: ActivityEvent[] };
 type Cache = { current?: Decoded; previous?: Decoded; decodes: number };
+
+// These bytes never leave this process. Use the host's native codec when
+// available, and retain the portable reader for Node and older Bun hosts.
+const bun = (globalThis as typeof globalThis & { Bun?: {
+  zstdCompressSync(input: string, options: { level: number }): Uint8Array;
+  zstdDecompressSync(input: Uint8Array): Uint8Array;
+} }).Bun;
+const native = typeof bun?.zstdCompressSync === "function" && typeof bun.zstdDecompressSync === "function" ? bun : undefined;
+const decoder = new TextDecoder();
 
 class ArchivedActivity {
   constructor(readonly page: Page, readonly index: number, readonly parent: boolean) {}
@@ -30,7 +39,8 @@ export function activityValue(ref: ActivityRef): ActivityEvent {
     // Keep both so exact duplicate checks don't re-inflate two pages per fact.
     let next = cache.previous;
     if (next?.page !== page) {
-      next = { page, values: JSON.parse(inflateRawSync(page.bytes!).toString("utf8")) };
+      const bytes = native ? native.zstdDecompressSync(page.bytes!) : inflateRawSync(page.bytes!);
+      next = { page, values: JSON.parse(decoder.decode(bytes)) };
       cache.decodes++;
     }
     cache.previous = cache.current;
@@ -41,15 +51,18 @@ export function activityValue(ref: ActivityRef): ActivityEvent {
   return event;
 }
 
-/** One append page and two decoded pages per physical ledger. All consumers
+/** Ancestry and timing have independent cursors. Keep parent-only pages
+ * separate so sparse links cannot pull in every tool invocation. All consumers
  * share the same slots. Exact timings are already projected; clock ticks and
  * route changes do not decode history. Nothing is written back to the ledger. */
 export class ActivityArchive {
   private readonly cache: Cache = { decodes: 0 };
+  private readonly parents: Cache = { decodes: 0 };
   private page: Page = { values: [], cache: this.cache };
+  private parentPage: Page = { values: [], cache: this.parents };
   readonly refs: ArchivedActivity[] = [];
   bytes = 0;
-  get pageDecodes(): number { return this.cache.decodes; }
+  get pageDecodes(): number { return this.cache.decodes + this.parents.decodes; }
 
   append(events: readonly ActivityEvent[]): void {
     for (const event of events) {
@@ -59,15 +72,18 @@ export class ActivityArchive {
   }
 
   push(event: ActivityEvent): ArchivedActivity {
-    const page = this.page;
-    const ref = new ArchivedActivity(page, page.values!.length, event.kind === "parent" || !!event.parentSessionID);
+    const parent = event.kind === "parent" || !!event.parentSessionID;
+    const page = parent ? this.parentPage : this.page;
+    const ref = new ArchivedActivity(page, page.values!.length, parent);
     page.values!.push(event);
     this.refs.push(ref);
     if (page.values!.length === pageSize) {
-      page.bytes = deflateRawSync(JSON.stringify(page.values), { level: 1 });
+      const text = JSON.stringify(page.values);
+      page.bytes = native ? native.zstdCompressSync(text, { level: 1 }) : deflateRawSync(text, { level: 1 });
       this.bytes += page.bytes.length;
       page.values = undefined;
-      this.page = { values: [], cache: this.cache };
+      if (parent) this.parentPage = { values: [], cache: this.parents };
+      else this.page = { values: [], cache: this.cache };
     }
     return ref;
   }

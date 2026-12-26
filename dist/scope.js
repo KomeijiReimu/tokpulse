@@ -19,15 +19,18 @@ function evidence(sourceScope, reason, parentSessionID) {
 export function coerceScopeEvidence(value) {
   const raw = object(value);
   if (raw.version !== 1 || !["user", "magic-session", "magic-message", "pending"].includes(raw.sourceScope)) return undefined;
-  const reasons = Array.isArray(raw.reasons) ? [...new Set(raw.reasons.slice(0, 64).filter(reason => SCOPE_REASONS.includes(reason)))] : [];
-  return {
+  const reasons = [];
+  if (Array.isArray(raw.reasons)) for (let i = 0; i < Math.min(raw.reasons.length, 64); i++) {
+    const reason = raw.reasons[i];
+    if (SCOPE_REASONS.includes(reason) && !reasons.includes(reason)) reasons.push(reason);
+  }
+  const result = {
     version: 1,
     sourceScope: raw.sourceScope,
-    reasons: reasons.slice(0, SCOPE_REASONS.length),
-    ...(raw.parentSessionID === null || typeof raw.parentSessionID === "string" && raw.parentSessionID ? {
-      parentSessionID: raw.parentSessionID
-    } : {})
+    reasons
   };
+  if (raw.parentSessionID === null || typeof raw.parentSessionID === "string" && raw.parentSessionID) result.parentSessionID = raw.parentSessionID;
+  return result;
 }
 export function classifySessionMetadata(value) {
   const raw = object(value);

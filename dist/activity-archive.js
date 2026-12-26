@@ -3,6 +3,11 @@ import { deflateRawSync, inflateRawSync } from "node:zlib";
 // and copies of a fact have their own identities and cannot inherit its slot.
 const slot = Symbol("activity archive");
 const pageSize = 256;
+// These bytes never leave this process. Use the host's native codec when
+// available, and retain the portable reader for Node and older Bun hosts.
+const bun = globalThis.Bun;
+const native = typeof bun?.zstdCompressSync === "function" && typeof bun.zstdDecompressSync === "function" ? bun : undefined;
+const decoder = new TextDecoder();
 class ArchivedActivity {
   constructor(page, index, parent) {
     this.page = page;
@@ -30,9 +35,10 @@ export function activityValue(ref) {
     // Keep both so exact duplicate checks don't re-inflate two pages per fact.
     let next = cache.previous;
     if (next?.page !== page) {
+      const bytes = native ? native.zstdDecompressSync(page.bytes) : inflateRawSync(page.bytes);
       next = {
         page,
-        values: JSON.parse(inflateRawSync(page.bytes).toString("utf8"))
+        values: JSON.parse(decoder.decode(bytes))
       };
       cache.decodes++;
     }
@@ -46,21 +52,29 @@ export function activityValue(ref) {
   return event;
 }
 
-/** One append page and two decoded pages per physical ledger. All consumers
+/** Ancestry and timing have independent cursors. Keep parent-only pages
+ * separate so sparse links cannot pull in every tool invocation. All consumers
  * share the same slots. Exact timings are already projected; clock ticks and
  * route changes do not decode history. Nothing is written back to the ledger. */
 export class ActivityArchive {
   cache = {
     decodes: 0
   };
+  parents = {
+    decodes: 0
+  };
   page = {
     values: [],
     cache: this.cache
   };
+  parentPage = {
+    values: [],
+    cache: this.parents
+  };
   refs = [];
   bytes = 0;
   get pageDecodes() {
-    return this.cache.decodes;
+    return this.cache.decodes + this.parents.decodes;
   }
   append(events) {
     for (const event of events) {
@@ -72,17 +86,24 @@ export class ActivityArchive {
     }
   }
   push(event) {
-    const page = this.page;
-    const ref = new ArchivedActivity(page, page.values.length, event.kind === "parent" || !!event.parentSessionID);
+    const parent = event.kind === "parent" || !!event.parentSessionID;
+    const page = parent ? this.parentPage : this.page;
+    const ref = new ArchivedActivity(page, page.values.length, parent);
     page.values.push(event);
     this.refs.push(ref);
     if (page.values.length === pageSize) {
-      page.bytes = deflateRawSync(JSON.stringify(page.values), {
+      const text = JSON.stringify(page.values);
+      page.bytes = native ? native.zstdCompressSync(text, {
+        level: 1
+      }) : deflateRawSync(text, {
         level: 1
       });
       this.bytes += page.bytes.length;
       page.values = undefined;
-      this.page = {
+      if (parent) this.parentPage = {
+        values: [],
+        cache: this.parents
+      };else this.page = {
         values: [],
         cache: this.cache
       };

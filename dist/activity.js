@@ -43,95 +43,54 @@ export function normalizeActivityEvent(value) {
   const explicitKind = value.kind;
   const kind = explicitKind === "lifecycle" || explicitKind === "parent" || explicitKind === "work" || explicitKind === "execution-scope" ? explicitKind : explicitKind === undefined ? inferEventKind(value) : undefined;
   if (!kind) return undefined;
-  const scope = coerceScopeEvidence(value.scope);
-  const common = {
+
+  // Construct one whitelisted object rather than spreading a chain of
+  // temporary records for every JSONL row. Absent fields stay absent.
+  const event = {
     version: value.version === 1 ? 1 : ACTIVITY_VERSION,
     kind,
     sessionID,
     timestamp,
     observedAt,
-    instanceID,
-    ...(seq === undefined ? {} : {
-      seq
-    }),
-    ...(instanceEndedAt === undefined ? {} : {
-      instanceEndedAt
-    }),
-    ...(lastObservedAt === undefined ? {} : {
-      lastObservedAt
-    }),
-    ...(scope ? {
-      scope
-    } : {}),
-    ...(nonEmptyString(value.executionID) ? {
-      executionID: value.executionID
-    } : {}),
-    ...(nonEmptyString(value.sourceEventID) ? {
-      sourceEventID: value.sourceEventID
-    } : {}),
-    ...(Number.isSafeInteger(value.sourceSequence) ? {
-      sourceSequence: value.sourceSequence
-    } : {})
+    instanceID
   };
-  let event;
-  if (kind === "lifecycle") {
+  if (seq !== undefined) event.seq = seq;
+  if (instanceEndedAt !== undefined) event.instanceEndedAt = instanceEndedAt;
+  if (lastObservedAt !== undefined) event.lastObservedAt = lastObservedAt;
+  const scope = value.scope === undefined ? undefined : coerceScopeEvidence(value.scope);
+  if (scope) event.scope = scope;
+  if (nonEmptyString(value.executionID)) event.executionID = value.executionID;
+  if (nonEmptyString(value.sourceEventID)) event.sourceEventID = value.sourceEventID;
+  if (Number.isSafeInteger(value.sourceSequence)) event.sourceSequence = value.sourceSequence;
+  if (event.kind === "lifecycle") {
     if (!isLifecycleState(value.state)) return undefined;
     const parentSessionID = normalizeParentSessionID(value.parentSessionID ?? value.parentSessionId);
-    event = {
-      ...common,
-      kind: "lifecycle",
-      state: value.state,
-      ...(parentSessionID === undefined ? {} : {
-        parentSessionID
-      })
-    };
-  } else if (kind === "parent") {
+    event.state = value.state;
+    if (parentSessionID !== undefined) event.parentSessionID = parentSessionID;
+  } else if (event.kind === "parent") {
     const rawParentSessionID = value.parentSessionID ?? value.parentSessionId;
     if (rawParentSessionID !== undefined && rawParentSessionID !== null && typeof rawParentSessionID !== "string") {
       return undefined;
     }
     const parentSessionID = normalizeParentSessionID(rawParentSessionID);
-    event = {
-      ...common,
-      kind: "parent",
-      ...(parentSessionID === undefined ? {} : {
-        parentSessionID
-      })
-    };
-  } else if (kind === "work") {
-    const executionID = nonEmptyString(value.executionID);
+    if (parentSessionID !== undefined) event.parentSessionID = parentSessionID;
+  } else if (event.kind === "work") {
     const workID = nonEmptyString(value.workID);
     const measurementScope = coerceScopeEvidence(value.measurementScope);
-    if (value.version === 1 || !executionID || !workID || !measurementScope || !["step", "tool"].includes(value.source) || !["start", "end"].includes(value.phase)) return undefined;
-    event = {
-      ...common,
-      kind,
-      executionID,
-      workID,
-      source: value.source,
-      phase: value.phase,
-      measurementScope,
-      ...(nonEmptyString(value.stepID) ? {
-        stepID: value.stepID
-      } : {})
-    };
+    if (value.version === 1 || !event.executionID || !workID || !measurementScope || value.source !== "step" && value.source !== "tool" || value.phase !== "start" && value.phase !== "end") return undefined;
+    event.workID = workID;
+    event.source = value.source;
+    event.phase = value.phase;
+    event.measurementScope = measurementScope;
+    if (nonEmptyString(value.stepID)) event.stepID = value.stepID;
   } else {
-    const executionID = nonEmptyString(value.executionID);
-    if (value.version === 1 || !executionID || value.classification !== "pure-maintenance" || value.coverage !== "complete") return undefined;
-    event = {
-      ...common,
-      kind,
-      executionID,
-      classification: "pure-maintenance",
-      coverage: "complete"
-    };
+    if (value.version === 1 || !event.executionID || value.classification !== "pure-maintenance" || value.coverage !== "complete") return undefined;
+    event.classification = "pure-maintenance";
+    event.coverage = "complete";
   }
   const suppliedEventID = nonEmptyString(value.eventID) ?? nonEmptyString(value.eventId);
-  const eventID = suppliedEventID ?? activityEventFingerprint(event);
-  return {
-    ...event,
-    eventID
-  };
+  event.eventID = suppliedEventID ?? activityEventFingerprint(event);
+  return event;
 }
 export function normalizeActivityEvents(values) {
   return values.map(normalizeActivityEvent).filter(event => event !== undefined);
@@ -143,23 +102,47 @@ export function normalizeActivityEvents(values) {
  * an explicit eventID remain distinct facts.
  */
 export class ActivityFactSet {
-  // Numeric buckets avoid pinning the long ID strings in compressed pages.
-  // A hit is only a candidate: compare both the full ID and the full payload.
-  byID = new Map();
+  // Append-only: each pair is [ID hash, one-based row]. Keep the references
+  // dense, and rehash without ever inflating a sealed page. A matching hash
+  // is only a candidate; equality still checks the original ID and payload.
+  slots = new Int32Array(0);
+  rows = [];
   count = 0;
   get size() {
     return this.count;
   }
   clear() {
-    this.byID.clear();
+    this.slots = new Int32Array(0);
+    this.rows.length = 0;
     this.count = 0;
+  }
+  grow() {
+    const old = this.slots,
+      next = new Int32Array(old.length ? old.length * 2 : 16);
+    const mask = next.length - 2;
+    for (let i = 0; i < old.length; i += 2) if (old[i + 1]) {
+      let at = Math.imul(old[i] ^ old[i] >>> 16, 2) & mask;
+      while (next[at + 1]) at = at + 2 & mask;
+      next[at] = old[i];
+      next[at + 1] = old[i + 1];
+    }
+    this.slots = next;
   }
   add(event) {
     const id = event.eventID;
     let bucket = 0;
     for (let i = 0; i < id.length; i++) bucket = Math.imul(bucket, 31) + id.charCodeAt(i) | 0;
-    const prior = this.byID.get(bucket);
-    if (!prior) this.byID.set(bucket, activityRef(event));else {
+    if (this.rows.length * 3 >= this.slots.length) this.grow();
+    const slots = this.slots,
+      mask = slots.length - 2;
+    let at = Math.imul(bucket ^ bucket >>> 16, 2) & mask;
+    while (slots[at + 1] && slots[at] !== bucket) at = at + 2 & mask;
+    const row = slots[at + 1] - 1;
+    if (row < 0) {
+      slots[at] = bucket;
+      slots[at + 1] = this.rows.push(activityRef(event));
+    } else {
+      const prior = this.rows[row];
       if (prior === event || prior === activityRef(event)) return false;
       const key = JSON.stringify([id, activityEventSemanticCanonical(event)]);
       if (prior instanceof Set) {
@@ -169,7 +152,7 @@ export class ActivityFactSet {
         const original = activityValue(prior);
         const first = JSON.stringify([original.eventID, activityEventSemanticCanonical(original)]);
         if (key === first) return false;
-        this.byID.set(bucket, new Set([first, key]));
+        this.rows[row] = new Set([first, key]);
       }
     }
     this.count++;
@@ -185,6 +168,9 @@ export function dedupeActivityEvents(values) {
   }
   return events;
 }
+
+/** Recovery needs order and exclusion evidence, not tool payloads. */
+
 export function compareActivityEvents(left, right) {
   if (left.timestamp !== right.timestamp) return left.timestamp - right.timestamp;
 
@@ -251,6 +237,8 @@ function activityParents(events, scopes = {}, parents) {
   return links;
 }
 function cachedSessionEligible(id, scopes, parents, cache) {
+  const known = cache.get(id);
+  if (known !== undefined) return known;
   const path = [],
     seen = new Set();
   let current = id;
@@ -280,17 +268,28 @@ export function filterActivityEvents(values, scopes = {}, parents) {
 
 /** Ledger readers already own normalized records. Preserve first receipt before sorting. */
 export function filterNormalizedActivityEvents(events, scopes, parents) {
-  const seen = new ActivityFactSet();
-  return filterOrderedActivity(events.filter(event => seen.add(event)).sort(compareActivityEvents), scopes, parents);
+  return filterOwnedActivityEvents(events.slice(), scopes, parents);
 }
-function filterOrderedActivity(events, scopes = {}, parents) {
+
+/** Consume a private scan buffer; recovery has already indexed its raw delivery order. */
+export function filterOwnedActivityEvents(events, scopes, parents) {
+  const seen = new ActivityFactSet();
+  let count = 0;
+  for (const event of events) if (seen.add(event)) events[count++] = event;
+  events.length = count;
+  seen.clear();
+  return filterOrderedActivity(events.sort(compareActivityEvents), scopes, parents);
+}
+export function filterOrderedActivity(events, scopes = {}, parents) {
   scopes = collectSessionScopeEvidence(events, scopes);
   const links = activityParents(events, scopes, parents);
   const eligible = new Map();
-  return events.filter(event => {
-    if (event.scope?.sourceScope === "magic-message") return false;
-    return cachedSessionEligible(event.sessionID, scopes, links, eligible);
-  });
+  let count = 0;
+  for (const event of events) {
+    if (event.scope?.sourceScope !== "magic-message" && cachedSessionEligible(event.sessionID, scopes, links, eligible)) events[count++] = event;
+  }
+  events.length = count;
+  return events;
 }
 export const calculateSessionActiveIntervals = calculateActiveIntervals;
 
@@ -1624,22 +1623,31 @@ export function createActivityProjector(initial = []) {
       active: snapshot.tails.size > 0
     };
   };
-  const ingest = (events, canonical) => {
+  const ingest = (events, canonical, unique = false) => {
     const cold = canonical ? new Map() : undefined;
+    let previous,
+      key = "";
     for (const raw of events) {
       const event = canonical ? raw : normalizeActivityEvent(raw);
       if (!event) continue;
       diagnostics.factMaterializations++;
-      const key = fullKey(event);
+      if (!previous || previous.sessionID !== event.sessionID || previous.instanceID !== event.instanceID || previous.executionID !== event.executionID) key = fullKey(event);
+      previous = event;
       if (selections.get(key)?.retired) continue;
       diagnostics.identityVisits++;
-      // The TUI selector has already deduplicated canonical ancestry, even
-      // across files. Parent-only records never need a span index.
-      if (!canonical || event.kind !== "parent") {
-        let owned = identitySets.get(key);
+      // Disk-only streams already have an exact index in the selector.
+      // Materialize an independent index only if this stream mixes in live
+      // facts or projected corrections, which may have different payloads.
+      let owned = identitySets.get(key);
+      if ((!canonical || event.kind !== "parent") && (!unique || owned || event.scope?.sourceScope === "magic-message")) {
         if (!owned) {
           owned = new ActivityFactSet();
           identitySets.set(key, owned);
+          const prior = streams.get(key);
+          if (prior) for (const ref of prior.facts) {
+            diagnostics.identityVisits++;
+            owned.add(activityValue(ref));
+          }
         }
         if (!owned.add(event)) continue;
       }
@@ -1764,8 +1772,8 @@ export function createActivityProjector(initial = []) {
     ingest(events) {
       ingest(events, false);
     },
-    ingestCanonical(events) {
-      ingest(events, true);
+    ingestCanonical(events, unique) {
+      ingest(events, true, unique);
     },
     setContext(next) {
       const parents = next.parentBySessionID instanceof Map ? new Map(next.parentBySessionID) : new Map(Object.entries(next.parentBySessionID ?? {}));
