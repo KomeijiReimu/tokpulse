@@ -44,6 +44,11 @@ jobs:
           bun run build
           git diff --exit-code -- dist
 
+      - name: Verify activity replay and memory budget
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: bun scripts/smoke-activity.mjs
+
       - name: Pack and verify package entry points
         run: |
           bun pm pack --filename "$RUNNER_TEMP/tokpulse.tgz"
