@@ -9,7 +9,7 @@ import { setProp as _$setProp } from "@opentui/solid";
 import { createElement as _$createElement } from "@opentui/solid";
 /** @jsxImportSource @opentui/solid */
 
-import { readLedgerText } from "./persistence-files.js";
+import { openLedgerReader } from "./persistence-files.js";
 import { watch, statSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
@@ -184,6 +184,7 @@ export function tuiActivityDiagnostics(store) {
   return {
     ...value.selection.diagnostics(),
     archiveBytes: [...snapshotsFor(store).runs.values()].reduce((n, snapshot) => n + snapshot.archive.bytes, 0),
+    archivePageDecodes: [...snapshotsFor(store).runs.values()].reduce((n, snapshot) => n + snapshot.archive.pageDecodes, 0),
     activeCandidates: value.candidates.size,
     compactContributions: [...store.sessionRuntime.values()].reduce((sum, runtime) => sum + (retiredContributions.get(runtime)?.size ?? 0), 0),
     activeResponses: store.active.size,
@@ -2455,6 +2456,35 @@ function snapshotsFor(store) {
 function physicalPaths(paths) {
   return [...new Set((typeof paths === "string" ? [paths] : paths).map(path => resolve(path)))];
 }
+async function readLedgerSnapshot(path, previous, parse) {
+  // Every attempt, including a retry, must validate the actual reader first.
+  const file = await openLedgerReader(path);
+  try {
+    const {
+      dev,
+      ino,
+      mtimeNs,
+      ctimeNs,
+      size
+    } = await file.stat({
+      bigint: true
+    });
+    const key = `${dev}:${ino}:${mtimeNs}:${ctimeNs}:${size}`;
+    if (previous?.key === key) return previous;
+    return {
+      key,
+      value: parse(await file.readFile("utf8"))
+    };
+  } finally {
+    await file.close();
+  }
+}
+
+// Compare the ordered inputs, not a dirty flag: a superseded drain may have
+// updated individual snapshots without ever applying their union.
+function unionKey(paths, files, limit) {
+  return JSON.stringify([limit, paths.map(path => [path, files.get(path)?.key])]);
+}
 export async function reloadHistory(store, api, path, totalsPath, maxRecords, generation = store.historyGeneration) {
   if (store.disposed) return;
   const sourceEpoch = store.sourceEpoch;
@@ -2462,13 +2492,17 @@ export async function reloadHistory(store, api, path, totalsPath, maxRecords, ge
   const histories = physicalPaths(path),
     totals = physicalPaths(totalsPath);
   let diskRecords;
-  let historyChanged = false;
+  let historyLoaded = false;
   for (const file of histories) {
     try {
-      const records = parseHistoryJsonl(await readLedgerText(file));
+      const previous = snapshots.history.get(file);
+      const snapshot = await readLedgerSnapshot(file, previous, parseHistoryJsonl);
       if (store.disposed || sourceEpoch !== store.sourceEpoch) return;
-      for (const record of records) {
-        if (record.time.completed !== undefined && record.quality !== "provisional") {
+      // A repeated read may still retire live work, even if this generation
+      // is superseded. An idle snapshot has already admitted its completions.
+      if (snapshot !== previous || store.active.size || store.sessionRuntime.size || observationRuntime(store).liveAssistantMessages.size) {
+        for (const record of snapshot.value) {
+          if (record.time.completed === undefined || record.quality === "provisional") continue;
           finalizeResponse(store, record.messageID, record.sessionID, store.active.get(record.messageID)?.responseEpoch, {
             completedAt: record.time.completed,
             authoritative: true
@@ -2476,9 +2510,9 @@ export async function reloadHistory(store, api, path, totalsPath, maxRecords, ge
         }
       }
       if (generation !== store.historyGeneration) return;
-      snapshots.history.set(file, records);
-      historyChanged = true;
-      sourceReadResult(store, "history", "loaded", file);
+      snapshots.history.set(file, snapshot);
+      historyLoaded = true;
+      sourceReadResult(store, "history", "loaded", file, snapshot === previous);
     } catch (error) {
       if (store.disposed || sourceEpoch !== store.sourceEpoch) return;
       if (generation === store.historyGeneration) {
@@ -2489,39 +2523,55 @@ export async function reloadHistory(store, api, path, totalsPath, maxRecords, ge
   }
   if (store.disposed || sourceEpoch !== store.sourceEpoch) return;
   if (generation !== store.historyGeneration) return;
-  if (historyChanged) {
-    const multipleSources = histories.length > 1;
-    diskRecords = mergeHistoryLayers(histories.flatMap(file => snapshots.history.get(file) ?? []), new Map(), multipleSources ? Number.MAX_SAFE_INTEGER : maxRecords);
-    // Cross-file windows use time order; live optimistic admission order stays intact.
-    if (multipleSources) diskRecords = diskRecords.sort((left, right) => (left.time.completed ?? left.time.start) - (right.time.completed ?? right.time.start) || left.messageID.localeCompare(right.messageID)).slice(-maxRecords);
+  if (historyLoaded) {
+    const key = unionKey(histories, snapshots.history, maxRecords);
+    if (snapshots.historyUnion?.key !== key) {
+      const multipleSources = histories.length > 1;
+      let value = mergeHistoryLayers(histories.flatMap(file => snapshots.history.get(file)?.value ?? []), new Map(), multipleSources ? Number.MAX_SAFE_INTEGER : maxRecords);
+      // Cross-file windows use time order; live optimistic admission order stays intact.
+      if (multipleSources) value = value.sort((left, right) => (left.time.completed ?? left.time.start) - (right.time.completed ?? right.time.start) || left.messageID.localeCompare(right.messageID)).slice(-maxRecords);
+      snapshots.historyUnion = {
+        key,
+        value
+      };
+    }
+    diskRecords = snapshots.historyUnion.value;
   }
   let totalsLedger;
-  let totalsChanged = false;
+  let totalsLoaded = false;
   for (const file of totals) {
     try {
-      const ledger = await readTotalsSnapshot(file);
+      const previous = snapshots.totals.get(file);
+      const snapshot = await readLedgerSnapshot(file, previous, content => coerceTotalsSnapshot(JSON.parse(content)));
       if (store.disposed || sourceEpoch !== store.sourceEpoch || generation !== store.historyGeneration) return;
-      if (ledger) {
-        snapshots.totals.set(file, ledger);
-        totalsChanged = true;
-      }
-      sourceReadResult(store, "totals", ledger ? "loaded" : "missing", file);
+      snapshots.totals.set(file, snapshot);
+      totalsLoaded = true;
+      sourceReadResult(store, "totals", "loaded", file, snapshot === previous);
     } catch (error) {
       if (store.disposed || sourceEpoch !== store.sourceEpoch || generation !== store.historyGeneration) return;
       sourceReadError(store, "totals", error, file);
-      warnWithToast(api, "totals read failed", error);
+      if (!isNodeError(error) || error.code !== "ENOENT") warnWithToast(api, "totals read failed", error);
     }
   }
   if (store.disposed || sourceEpoch !== store.sourceEpoch || generation !== store.historyGeneration) return;
-  if (totalsChanged) {
+  if (totalsLoaded) {
     try {
-      totalsLedger = mergeTotalsSources(totals.flatMap(file => {
-        const ledger = snapshots.totals.get(file);
-        return ledger ? [ledger] : [];
-      }));
-      snapshots.outcomes.delete("totals:union");
-      const last = totals[totals.length - 1];
-      if (last) sourceReadResult(store, "totals", snapshots.outcomes.get(`totals:${last}`).result, last);
+      const key = unionKey(totals, snapshots.totals);
+      if (snapshots.totalsUnion?.key !== key) {
+        const value = mergeTotalsSources(totals.flatMap(file => {
+          const ledger = snapshots.totals.get(file);
+          return ledger ? [ledger.value] : [];
+        }));
+        snapshots.totalsUnion = {
+          key,
+          value
+        };
+      }
+      totalsLedger = snapshots.totalsUnion.value;
+      if (snapshots.outcomes.delete("totals:union")) {
+        const last = totals[totals.length - 1];
+        sourceReadResult(store, "totals", snapshots.outcomes.get(`totals:${last}`).result, last);
+      }
     } catch (error) {
       sourceReadError(store, "totals", error, "union");
       warnWithToast(api, "totals sources cannot be combined", error);
@@ -2534,9 +2584,19 @@ export async function reloadHistory(store, api, path, totalsPath, maxRecords, ge
   // cannot block fresh totals, and a missing/failed totals read cannot erase the
   // same source's cumulative snapshot or its history detail window.
   if (diskRecords === undefined && !totalsLedger) return;
+  const model = tuiReadModel(store),
+    prior = snapshots.projection;
+  // Live runtimes and overlays also need LAST/contribution reconciliation;
+  // they do not all publish revisions. Only skip a stable disk-only view.
+  const diskOnly = !store.optimistic.size && !store.active.size && !store.sessionRuntime.size && !store.taskRuns.size && !store.messageScopes.size;
+  if (diskOnly && prior && prior.maxRecords === maxRecords && prior.history === diskRecords && prior.ledger === store.totalsLedger && prior.records === store.records && prior.disk === store.diskRecords && prior.registry === store.sourceScopes && prior.revision === store.sourceScopes.revision && prior.parents === model.parentVersion && store.sessionParents === model.parents && prior.last.length === store.lastCompletedBySession.size && prior.last.every(last => store.lastCompletedBySession.get(last.record.sessionID) === last)) {
+    retireCanonicalResponses(store);
+    return;
+  }
+  snapshots.projection = undefined;
   store.diskRecords = (diskRecords ?? store.diskRecords).map(record => withCanonicalLedgerSpeed(store.totalsLedger, record));
-  tuiReadModel(store).syncScopes();
-  store.sourceScopes = createScopeRegistry(collectSessionScopeEvidence(store.diskRecords, tuiReadModel(store).scopes));
+  model.syncScopes();
+  store.sourceScopes = createScopeRegistry(collectSessionScopeEvidence(store.diskRecords, model.scopes));
   for (const [id, record] of store.optimistic) {
     store.optimistic.set(id, withCanonicalLedgerSpeed(store.totalsLedger, record));
   }
@@ -2554,6 +2614,17 @@ export async function reloadHistory(store, api, path, totalsPath, maxRecords, ge
   hydrateHistoryState(store, store.diskRecords);
   store.records = scopedRecords(store, mergeHistoryLayers(store.diskRecords, store.optimistic, maxRecords, store.optimisticQuality, store.optimisticOrder));
   refreshScopeProjection(store);
+  if (diskOnly) snapshots.projection = {
+    history: diskRecords,
+    ledger: store.totalsLedger,
+    records: store.records,
+    disk: store.diskRecords,
+    registry: store.sourceScopes,
+    revision: store.sourceScopes.revision,
+    parents: model.parentVersion,
+    last: [...store.lastCompletedBySession.values()],
+    maxRecords
+  };
 }
 export async function reloadActivity(store, api, path, generation = store.activityGeneration) {
   if (store.disposed) return false;
@@ -2608,7 +2679,7 @@ export async function reloadActivity(store, api, path, generation = store.activi
         continue;
       }
       succeeded = true;
-      sourceReadResult(store, "runs", "loaded", read.file);
+      sourceReadResult(store, "runs", "loaded", read.file, delta.mode === "unchanged");
       if (delta.mode === "unchanged") continue;
       if (delta.mode === "reset") {
         reset = true;
@@ -2627,17 +2698,18 @@ export async function reloadActivity(store, api, path, generation = store.activi
     if (!reset && !added.length) return !selection.retryNeeded;
     // The selector already deduplicates normalized facts by their entire payload.
     // Reuse its result instead of serializing and indexing the whole ledger twice.
-    const events = reset ? [] : added;
+    const events = [];
     // Keep the physical boundary for ancestry: append order is meaningful
     // within a ledger, but the order of a session's directories is not.
     for (const [index, read] of reads.entries()) {
       const facts = reset ? snapshots.runs.get(read.file)?.archive.refs ?? [] : read.delta?.events ?? [];
       model.canonicalParents(parentFacts(facts), reset && index === 0, read.file);
-      if (reset) for (const fact of facts) events.push(fact);
+      if (reset && reads.length > 1) for (const fact of facts) events.push(fact);
     }
     let accepted;
     if (reset) {
-      value.canonical = store.activityRefs = selection.reset(events);
+      const input = reads.length === 1 ? snapshots.runs.get(reads[0].file).archive.refs : events;
+      value.canonical = store.activityRefs = selection.reset(input);
       accepted = store.activityRefs;
       selection.counters.canonicalArrayCopies += accepted.length;
     } else {
@@ -4389,18 +4461,6 @@ function emptyTotalsLedger() {
     settled: {}
   };
 }
-async function readTotalsSnapshot(path) {
-  // createTotalsStorage().read() keeps a process-local cache, so a ledger
-  // written by the server process would stay stale. Reload from disk instead.
-  let content;
-  try {
-    content = await readLedgerText(path);
-  } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") return undefined;
-    throw error;
-  }
-  return coerceTotalsSnapshot(JSON.parse(content));
-}
 function coerceTotalsSnapshot(value) {
   if (!isRecord(value) || value.version !== TOTALS_VERSION) {
     throw new TypeError("Invalid totals ledger");
@@ -4462,20 +4522,23 @@ function coerceSettled(value) {
 }
 function coerceDirectTotals(value) {
   if (!isRecord(value)) throw new TypeError("Invalid totals ledger");
-  if (value.speed !== undefined && !coerceSpeedTotals(value.speed)) throw new TypeError("Invalid totals ledger");
+  const speed = value.speed === undefined ? undefined : coerceSpeedTotals(value.speed);
+  if (value.speed !== undefined && !speed) throw new TypeError("Invalid totals ledger");
   return {
     tokens: coerceTotalsTokens(value.tokens),
     cost: requireNonNegative(value.cost),
     responseCount: requireNonNegative(value.responseCount),
-    ...(value.speed !== undefined ? {
-      speed: coerceSpeedTotals(value.speed)
+    ...(speed ? {
+      speed
     } : {})
   };
 }
 function coerceOpenContribution(value) {
   if (!isRecord(value)) throw new TypeError("Invalid totals ledger");
-  if (value.speed !== undefined && !coerceSpeedContribution(value.speed)) throw new TypeError("Invalid totals ledger");
-  if (value.update !== undefined && !coerceCompletionUpdate(value.update)) throw new TypeError("Invalid totals ledger");
+  const speed = value.speed === undefined ? undefined : coerceSpeedContribution(value.speed);
+  const update = value.update === undefined ? undefined : coerceCompletionUpdate(value.update);
+  const excluded = value.excluded === undefined ? undefined : coerceScopeEvidence(value.excluded);
+  if (value.speed !== undefined && !speed || value.update !== undefined && !update) throw new TypeError("Invalid totals ledger");
   const sessionID = value.sessionID;
   if (typeof sessionID !== "string" || sessionID.length === 0) {
     throw new TypeError("Invalid totals ledger");
@@ -4489,14 +4552,14 @@ function coerceOpenContribution(value) {
     quality,
     tokens: coerceTotalsTokens(value.tokens),
     cost: requireNonNegative(value.cost),
-    ...(value.speed !== undefined ? {
-      speed: coerceSpeedContribution(value.speed)
+    ...(speed ? {
+      speed
     } : {}),
-    ...(value.update !== undefined ? {
-      update: coerceCompletionUpdate(value.update)
+    ...(update ? {
+      update
     } : {}),
-    ...(coerceScopeEvidence(value.excluded) ? {
-      excluded: coerceScopeEvidence(value.excluded)
+    ...(excluded ? {
+      excluded
     } : {}),
     ...(isRecord(value.speedBackfill) && value.speedBackfill.version === 1 && value.speedBackfill.source === "server" ? {
       speedBackfill: {
@@ -5295,11 +5358,13 @@ function sourceReadError(store, ledger, error, path) {
 
 /** Only an actual safe-FD read can establish availability. Keep prior knowledge
  * on the same source, but let every new result clear that ledger's older error. */
-function sourceReadResult(store, ledger, result, physicalPath) {
+function sourceReadResult(store, ledger, result, physicalPath, unchanged = false) {
   const state = store.sourceState,
     path = physicalPath ?? state.paths?.[ledger] ?? ledger;
   const outcomes = snapshotsFor(store).outcomes;
-  outcomes.set(`${ledger}:${path}`, {
+  const key = `${ledger}:${path}`;
+  if (unchanged && outcomes.get(key)?.result === result) return;
+  outcomes.set(key, {
     ledger,
     path,
     result
@@ -5467,7 +5532,7 @@ export const initializeTui = async (api, rawOptions, quota, waitForSource = true
     }, 30);
   };
   const excludedSource = id => store.sourceScopes.isExcluded(id) || isSessionScopeExcluded(id, tuiReadModel(store).scopes, store.sessionParents);
-  const probeSource = async epoch => {
+  const probeSource = async (epoch, metadataChanged = false) => {
     const paths = store.sourceState.paths;
     if (!paths || disposed || epoch !== store.sourceEpoch) return;
     // Publish current read outcomes, not a pre/post-stat guess or an older
@@ -5478,10 +5543,12 @@ export const initializeTui = async (api, rawOptions, quota, waitForSource = true
     } = store.sourceState;
     const unavailableSessions = store.sourceState.unavailableSessions?.filter(id => !excludedSource(id));
     const loading = historyAppliedGeneration < reloadGeneration || activityAppliedGeneration < activityReloadGeneration;
+    const status = Object.keys(errors ?? {}).length ? "error" : loading ? "loading" : missing?.length ? "missing" : unavailableSessions?.length ? "partial" : "ready";
+    if (!metadataChanged && status === store.sourceState.status && unavailableSessions?.length === store.sourceState.unavailableSessions?.length) return;
     store.sourceState = {
       ...store.sourceState,
       unavailableSessions,
-      status: Object.keys(errors ?? {}).length ? "error" : loading ? "loading" : missing?.length ? "missing" : unavailableSessions?.length ? "partial" : "ready"
+      status
     };
     store.bump();
   };
@@ -5494,15 +5561,12 @@ export const initializeTui = async (api, rawOptions, quota, waitForSource = true
   const familyIDs = () => {
     const ids = new Set();
     if (!selectedSessionID) return ids;
-    ids.add(selectedSessionID);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const [id, parent] of store.sessionParents) if (parent && ids.has(parent) && !ids.has(id) && !excludedSource(id)) {
-        ids.add(id);
-        changed = true;
-      }
-    }
+    const model = tuiReadModel(store);
+    model.adoptParents();
+    model.visitAffected([selectedSessionID], id => {
+      if (id !== selectedSessionID && excludedSource(id)) return false;
+      ids.add(id);
+    });
     return ids;
   };
   const watchSources = () => {
@@ -5630,7 +5694,7 @@ export const initializeTui = async (api, rawOptions, quota, waitForSource = true
             ...store.sourceState,
             errors
           };
-          await probeSource(epoch);
+          await probeSource(epoch, true);
         }
       }
     })().finally(() => {
@@ -5639,9 +5703,11 @@ export const initializeTui = async (api, rawOptions, quota, waitForSource = true
     return discovery;
   };
   const discoverNewFamily = () => {
-    if (discovery) {
-      if ([...familyIDs()].some(id => !discovered.has(id))) discoveryDirty = true;
-    } else if ([...familyIDs()].some(id => !discovered.has(id))) void discoverSources();
+    if (!api[sessionSourcePort]) return;
+    for (const id of familyIDs()) if (!discovered.has(id)) {
+      if (discovery) discoveryDirty = true;else void discoverSources();
+      break;
+    }
   };
   const bindSource = (sessionID, directory) => {
     if (disposed) return Promise.resolve();

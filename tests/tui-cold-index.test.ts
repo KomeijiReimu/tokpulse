@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ActivityArchive, activityValue } from "../src/activity-archive.js";
+import { ActivityArchive, activityValue, parentFacts } from "../src/activity-archive.js";
 import { normalizeActivityEvent, type ActivityEvent, type ActivityEventInput } from "../src/activity.js";
 import { TuiActivitySelection, tuiReadModel } from "../src/tui-read-model.js";
 import { createRuntimeStore } from "../src/tui.js";
@@ -18,6 +18,41 @@ function run(sessionID: string, executionID: string, maintenance = false): Activ
 }
 const live = (event: ActivityEvent) => fact({ ...event, instanceID: "local", eventID: `local:${event.eventID}` });
 const history = () => Array.from({ length: 128 }, (_, i) => run(`s${i}`, "e")).flat();
+
+test("sparse ancestry reads only its own page and preserves interleaved delivery order", () => {
+  const archive = new ActivityArchive(), links: ActivityEvent[] = [], events: ActivityEvent[] = [];
+  for (let i = 0; i < 256; i++) {
+    const sessionID = `会话-${i}`;
+    const link = fact({ sessionID, kind: "parent", timestamp: i, parentSessionID: i % 2 ? "root" : null });
+    links.push(link);
+    events.push(...run(sessionID, "e"), link);
+  }
+  for (const event of events) archive.push(event);
+  assert.deepEqual([...parentFacts(archive.refs)], links);
+  assert.equal(archive.pageDecodes, 1);
+  assert.deepEqual(archive.refs.map(activityValue), events);
+  assert.equal(archive.pageDecodes, 5);
+});
+
+test("a live receipt promotes just its own archived stream without replaying duplicates", () => {
+  const store = createRuntimeStore(1, 0), selection = new TuiActivitySelection(store);
+  try {
+    const archive = new ActivityArchive(), events = history();
+    for (const event of events) archive.push(event);
+    selection.reset(archive.refs);
+    const before = selection.diagnostics();
+    selection.projector.ingest([events[2]]);
+    const mixed = selection.diagnostics();
+    assert.equal(mixed.ingested, before.ingested);
+    assert.equal(mixed.identityVisits - before.identityVisits, 5);
+    const stronger = run("s0", "e", true)[2];
+    selection.projector.ingest([stronger]);
+    selection.addCanonical([stronger]);
+    assert.equal(selection.diagnostics().ingested, before.ingested + 1);
+    assert.equal(selection.projector.totals("s0").directMilliseconds, 40);
+    assert.equal(selection.projector.totals("s1").directMilliseconds, 100);
+  } finally { selection.dispose(); store.disposeSignals(); }
+});
 
 test("a replayed block decodes pages, not individual duplicate facts", () => {
   const store = createRuntimeStore(1, 0), selection = new TuiActivitySelection(store);

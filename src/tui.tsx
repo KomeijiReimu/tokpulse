@@ -1,6 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 
-import { readLedgerText } from "./persistence-files.js";
+import { openLedgerReader } from "./persistence-files.js";
 import { watch, statSync, type FSWatcher } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
@@ -198,6 +198,7 @@ export function tuiActivityDiagnostics(store: RuntimeStore) {
   const value = tuiActivity(store);
   return { ...value.selection.diagnostics(),
     archiveBytes: [...snapshotsFor(store).runs.values()].reduce((n, snapshot) => n + snapshot.archive.bytes, 0),
+    archivePageDecodes: [...snapshotsFor(store).runs.values()].reduce((n, snapshot) => n + snapshot.archive.pageDecodes, 0),
     activeCandidates: value.candidates.size,
     compactContributions: [...store.sessionRuntime.values()].reduce((sum, runtime) => sum + (retiredContributions.get(runtime)?.size ?? 0), 0),
     activeResponses: store.active.size, optimisticResponses: store.optimistic.size,
@@ -3350,9 +3351,16 @@ export function hydrateHistoryState(
 }
 
 type SourceReadOutcome = "loaded" | "missing" | { error: string };
+type LedgerSnapshot<T> = { key: string; value: T };
 type SourceSnapshots = {
-  history: Map<string, HistoryRecord[]>;
-  totals: Map<string, TotalsLedger>;
+  history: Map<string, LedgerSnapshot<HistoryRecord[]>>;
+  totals: Map<string, LedgerSnapshot<TotalsLedger>>;
+  historyUnion?: LedgerSnapshot<HistoryRecord[]>;
+  totalsUnion?: LedgerSnapshot<TotalsLedger>;
+  projection?: {
+    history?: HistoryRecord[]; ledger: TotalsLedger; records: HistoryRecord[]; disk: HistoryRecord[];
+    registry: ScopeRegistry; revision: number; parents: number; last: LastCompletedSnapshot[]; maxRecords: number;
+  };
   runs: Map<string, { cursor?: ActivityReadCursor; archive: ActivityArchive }>;
   runPaths: string[];
   outcomes: Map<string, { ledger: keyof TuiSourcePaths; path: string; result: SourceReadOutcome }>;
@@ -3370,6 +3378,24 @@ function physicalPaths(paths: string | readonly string[]): string[] {
   return [...new Set((typeof paths === "string" ? [paths] : paths).map((path) => resolve(path)))];
 }
 
+async function readLedgerSnapshot<T>(path: string, previous: LedgerSnapshot<T> | undefined,
+  parse: (content: string) => T): Promise<LedgerSnapshot<T>> {
+  // Every attempt, including a retry, must validate the actual reader first.
+  const file = await openLedgerReader(path);
+  try {
+    const { dev, ino, mtimeNs, ctimeNs, size } = await file.stat({ bigint: true });
+    const key = `${dev}:${ino}:${mtimeNs}:${ctimeNs}:${size}`;
+    if (previous?.key === key) return previous;
+    return { key, value: parse(await file.readFile("utf8")) };
+  } finally { await file.close(); }
+}
+
+// Compare the ordered inputs, not a dirty flag: a superseded drain may have
+// updated individual snapshots without ever applying their union.
+function unionKey<T>(paths: string[], files: Map<string, LedgerSnapshot<T>>, limit?: number): string {
+  return JSON.stringify([limit, paths.map((path) => [path, files.get(path)?.key])]);
+}
+
 export async function reloadHistory(
   store: RuntimeStore,
   api: TuiPluginApi,
@@ -3383,20 +3409,24 @@ export async function reloadHistory(
   const snapshots = snapshotsFor(store);
   const histories = physicalPaths(path), totals = physicalPaths(totalsPath);
   let diskRecords: HistoryRecord[] | undefined;
-  let historyChanged = false;
+  let historyLoaded = false;
   for (const file of histories) {
     try {
-      const records = parseHistoryJsonl(await readLedgerText(file));
+      const previous = snapshots.history.get(file);
+      const snapshot = await readLedgerSnapshot(file, previous, parseHistoryJsonl);
       if (store.disposed || sourceEpoch !== store.sourceEpoch) return;
-      for (const record of records) {
-        if (record.time.completed !== undefined && record.quality !== "provisional") {
+      // A repeated read may still retire live work, even if this generation
+      // is superseded. An idle snapshot has already admitted its completions.
+      if (snapshot !== previous || store.active.size || store.sessionRuntime.size || observationRuntime(store).liveAssistantMessages.size) {
+        for (const record of snapshot.value) {
+          if (record.time.completed === undefined || record.quality === "provisional") continue;
           finalizeResponse(store, record.messageID, record.sessionID, store.active.get(record.messageID)?.responseEpoch,
             { completedAt: record.time.completed, authoritative: true });
         }
       }
       if (generation !== store.historyGeneration) return;
-      snapshots.history.set(file, records); historyChanged = true;
-      sourceReadResult(store, "history", "loaded", file);
+      snapshots.history.set(file, snapshot); historyLoaded = true;
+      sourceReadResult(store, "history", "loaded", file, snapshot === previous);
     } catch (error) {
       if (store.disposed || sourceEpoch !== store.sourceEpoch) return;
       if (generation === store.historyGeneration) {
@@ -3407,40 +3437,52 @@ export async function reloadHistory(
   }
   if (store.disposed || sourceEpoch !== store.sourceEpoch) return;
   if (generation !== store.historyGeneration) return;
-  if (historyChanged) {
-    const multipleSources = histories.length > 1;
-    diskRecords = mergeHistoryLayers(histories.flatMap((file) => snapshots.history.get(file) ?? []), new Map(),
-      multipleSources ? Number.MAX_SAFE_INTEGER : maxRecords);
-    // Cross-file windows use time order; live optimistic admission order stays intact.
-    if (multipleSources) diskRecords = diskRecords
-      .sort((left, right) => (left.time.completed ?? left.time.start) - (right.time.completed ?? right.time.start)
-        || left.messageID.localeCompare(right.messageID))
-      .slice(-maxRecords);
+  if (historyLoaded) {
+    const key = unionKey(histories, snapshots.history, maxRecords);
+    if (snapshots.historyUnion?.key !== key) {
+      const multipleSources = histories.length > 1;
+      let value = mergeHistoryLayers(histories.flatMap((file) => snapshots.history.get(file)?.value ?? []), new Map(),
+        multipleSources ? Number.MAX_SAFE_INTEGER : maxRecords);
+      // Cross-file windows use time order; live optimistic admission order stays intact.
+      if (multipleSources) value = value
+        .sort((left, right) => (left.time.completed ?? left.time.start) - (right.time.completed ?? right.time.start)
+          || left.messageID.localeCompare(right.messageID))
+        .slice(-maxRecords);
+      snapshots.historyUnion = { key, value };
+    }
+    diskRecords = snapshots.historyUnion.value;
   }
 
   let totalsLedger: TotalsLedger | undefined;
-  let totalsChanged = false;
+  let totalsLoaded = false;
   for (const file of totals) {
     try {
-      const ledger = await readTotalsSnapshot(file);
+      const previous = snapshots.totals.get(file);
+      const snapshot = await readLedgerSnapshot(file, previous, (content) => coerceTotalsSnapshot(JSON.parse(content)));
       if (store.disposed || sourceEpoch !== store.sourceEpoch || generation !== store.historyGeneration) return;
-      if (ledger) { snapshots.totals.set(file, ledger); totalsChanged = true; }
-      sourceReadResult(store, "totals", ledger ? "loaded" : "missing", file);
+      snapshots.totals.set(file, snapshot); totalsLoaded = true;
+      sourceReadResult(store, "totals", "loaded", file, snapshot === previous);
     } catch (error) {
       if (store.disposed || sourceEpoch !== store.sourceEpoch || generation !== store.historyGeneration) return;
       sourceReadError(store, "totals", error, file);
-      warnWithToast(api, "totals read failed", error);
+      if (!isNodeError(error) || error.code !== "ENOENT") warnWithToast(api, "totals read failed", error);
     }
   }
   if (store.disposed || sourceEpoch !== store.sourceEpoch || generation !== store.historyGeneration) return;
-  if (totalsChanged) {
+  if (totalsLoaded) {
     try {
-      totalsLedger = mergeTotalsSources(totals.flatMap((file) => {
-        const ledger = snapshots.totals.get(file); return ledger ? [ledger] : [];
-      }));
-      snapshots.outcomes.delete("totals:union");
-      const last = totals[totals.length - 1];
-      if (last) sourceReadResult(store, "totals", snapshots.outcomes.get(`totals:${last}`)!.result, last);
+      const key = unionKey(totals, snapshots.totals);
+      if (snapshots.totalsUnion?.key !== key) {
+        const value = mergeTotalsSources(totals.flatMap((file) => {
+          const ledger = snapshots.totals.get(file); return ledger ? [ledger.value] : [];
+        }));
+        snapshots.totalsUnion = { key, value };
+      }
+      totalsLedger = snapshots.totalsUnion.value;
+      if (snapshots.outcomes.delete("totals:union")) {
+        const last = totals[totals.length - 1];
+        sourceReadResult(store, "totals", snapshots.outcomes.get(`totals:${last}`)!.result, last);
+      }
     } catch (error) {
       sourceReadError(store, "totals", error, "union");
       warnWithToast(api, "totals sources cannot be combined", error);
@@ -3454,9 +3496,23 @@ export async function reloadHistory(
   // cannot block fresh totals, and a missing/failed totals read cannot erase the
   // same source's cumulative snapshot or its history detail window.
   if (diskRecords === undefined && !totalsLedger) return;
+  const model = tuiReadModel(store), prior = snapshots.projection;
+  // Live runtimes and overlays also need LAST/contribution reconciliation;
+  // they do not all publish revisions. Only skip a stable disk-only view.
+  const diskOnly = !store.optimistic.size && !store.active.size && !store.sessionRuntime.size && !store.taskRuns.size
+    && !store.messageScopes.size;
+  if (diskOnly && prior && prior.maxRecords === maxRecords && prior.history === diskRecords && prior.ledger === store.totalsLedger
+    && prior.records === store.records && prior.disk === store.diskRecords && prior.registry === store.sourceScopes
+    && prior.revision === store.sourceScopes.revision && prior.parents === model.parentVersion && store.sessionParents === model.parents
+    && prior.last.length === store.lastCompletedBySession.size
+    && prior.last.every((last) => store.lastCompletedBySession.get(last.record.sessionID) === last)) {
+    retireCanonicalResponses(store);
+    return;
+  }
+  snapshots.projection = undefined;
   store.diskRecords = (diskRecords ?? store.diskRecords).map((record) => withCanonicalLedgerSpeed(store.totalsLedger, record));
-  tuiReadModel(store).syncScopes();
-  store.sourceScopes = createScopeRegistry(collectSessionScopeEvidence(store.diskRecords, tuiReadModel(store).scopes));
+  model.syncScopes();
+  store.sourceScopes = createScopeRegistry(collectSessionScopeEvidence(store.diskRecords, model.scopes));
   for (const [id, record] of store.optimistic) {
     store.optimistic.set(id, withCanonicalLedgerSpeed(store.totalsLedger, record));
   }
@@ -3480,6 +3536,11 @@ export async function reloadHistory(
     store.optimisticOrder,
   ));
   refreshScopeProjection(store);
+  if (diskOnly) snapshots.projection = {
+    history: diskRecords, ledger: store.totalsLedger, records: store.records, disk: store.diskRecords,
+    registry: store.sourceScopes, revision: store.sourceScopes.revision, parents: model.parentVersion,
+    last: [...store.lastCompletedBySession.values()], maxRecords,
+  };
 }
 
 export async function reloadActivity(
@@ -3521,7 +3582,7 @@ export async function reloadActivity(
       const delta = read.delta;
       if (!delta.cursor) { sourceReadResult(store, "runs", "missing", read.file); continue; }
       succeeded = true;
-      sourceReadResult(store, "runs", "loaded", read.file);
+      sourceReadResult(store, "runs", "loaded", read.file, delta.mode === "unchanged");
       if (delta.mode === "unchanged") continue;
       if (delta.mode === "reset") {
         reset = true;
@@ -3537,17 +3598,18 @@ export async function reloadActivity(
     if (!reset && !added.length) return !selection.retryNeeded;
     // The selector already deduplicates normalized facts by their entire payload.
     // Reuse its result instead of serializing and indexing the whole ledger twice.
-    const events: ActivityRef[] = reset ? [] : added;
+    const events: ActivityRef[] = [];
     // Keep the physical boundary for ancestry: append order is meaningful
     // within a ledger, but the order of a session's directories is not.
     for (const [index, read] of reads.entries()) {
       const facts = reset ? snapshots.runs.get(read.file)?.archive.refs ?? [] : read.delta?.events ?? [];
       model.canonicalParents(parentFacts(facts), reset && index === 0, read.file);
-      if (reset) for (const fact of facts) events.push(fact);
+      if (reset && reads.length > 1) for (const fact of facts) events.push(fact);
     }
     let accepted: readonly ActivityRef[];
     if (reset) {
-      value.canonical = store.activityRefs = selection.reset(events);
+      const input = reads.length === 1 ? snapshots.runs.get(reads[0].file)!.archive.refs : events;
+      value.canonical = store.activityRefs = selection.reset(input);
       accepted = store.activityRefs;
       selection.counters.canonicalArrayCopies += accepted.length;
     } else {
@@ -4753,19 +4815,6 @@ function emptyTotalsLedger(): TotalsLedger {
   };
 }
 
-async function readTotalsSnapshot(path: string): Promise<TotalsLedger | undefined> {
-  // createTotalsStorage().read() keeps a process-local cache, so a ledger
-  // written by the server process would stay stale. Reload from disk instead.
-  let content: string;
-  try {
-    content = await readLedgerText(path);
-  } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") return undefined;
-    throw error;
-  }
-  return coerceTotalsSnapshot(JSON.parse(content));
-}
-
 function coerceTotalsSnapshot(value: unknown): TotalsLedger {
   if (!isRecord(value) || value.version !== TOTALS_VERSION) {
     throw new TypeError("Invalid totals ledger");
@@ -4827,19 +4876,22 @@ function coerceSettled(value: unknown): Record<string, OpenContribution | true> 
 
 function coerceDirectTotals(value: unknown): SessionDirectTotals {
   if (!isRecord(value)) throw new TypeError("Invalid totals ledger");
-  if (value.speed !== undefined && !coerceSpeedTotals(value.speed)) throw new TypeError("Invalid totals ledger");
+  const speed = value.speed === undefined ? undefined : coerceSpeedTotals(value.speed);
+  if (value.speed !== undefined && !speed) throw new TypeError("Invalid totals ledger");
   return {
     tokens: coerceTotalsTokens(value.tokens),
     cost: requireNonNegative(value.cost),
     responseCount: requireNonNegative(value.responseCount),
-    ...(value.speed !== undefined ? { speed: coerceSpeedTotals(value.speed) } : {}),
+    ...(speed ? { speed } : {}),
   };
 }
 
 function coerceOpenContribution(value: unknown): OpenContribution {
   if (!isRecord(value)) throw new TypeError("Invalid totals ledger");
-  if (value.speed !== undefined && !coerceSpeedContribution(value.speed)) throw new TypeError("Invalid totals ledger");
-  if (value.update !== undefined && !coerceCompletionUpdate(value.update)) throw new TypeError("Invalid totals ledger");
+  const speed = value.speed === undefined ? undefined : coerceSpeedContribution(value.speed);
+  const update = value.update === undefined ? undefined : coerceCompletionUpdate(value.update);
+  const excluded = value.excluded === undefined ? undefined : coerceScopeEvidence(value.excluded);
+  if ((value.speed !== undefined && !speed) || (value.update !== undefined && !update)) throw new TypeError("Invalid totals ledger");
   const sessionID = value.sessionID;
   if (typeof sessionID !== "string" || sessionID.length === 0) {
     throw new TypeError("Invalid totals ledger");
@@ -4853,9 +4905,9 @@ function coerceOpenContribution(value: unknown): OpenContribution {
     quality,
     tokens: coerceTotalsTokens(value.tokens),
     cost: requireNonNegative(value.cost),
-    ...(value.speed !== undefined ? { speed: coerceSpeedContribution(value.speed) } : {}),
-    ...(value.update !== undefined ? { update: coerceCompletionUpdate(value.update) } : {}),
-    ...(coerceScopeEvidence(value.excluded) ? { excluded: coerceScopeEvidence(value.excluded) } : {}),
+    ...(speed ? { speed } : {}),
+    ...(update ? { update } : {}),
+    ...(excluded ? { excluded } : {}),
     ...(isRecord(value.speedBackfill) && value.speedBackfill.version === 1 && value.speedBackfill.source === "server"
       ? { speedBackfill: { version: 1 as const, source: "server" as const } } : {}),
   };
@@ -5414,10 +5466,12 @@ function sourceReadError(store: RuntimeStore, ledger: keyof TuiSourcePaths, erro
 
 /** Only an actual safe-FD read can establish availability. Keep prior knowledge
  * on the same source, but let every new result clear that ledger's older error. */
-function sourceReadResult(store: RuntimeStore, ledger: keyof TuiSourcePaths, result: SourceReadOutcome, physicalPath?: string): void {
+function sourceReadResult(store: RuntimeStore, ledger: keyof TuiSourcePaths, result: SourceReadOutcome, physicalPath?: string, unchanged = false): void {
   const state = store.sourceState, path = physicalPath ?? state.paths?.[ledger] ?? ledger;
   const outcomes = snapshotsFor(store).outcomes;
-  outcomes.set(`${ledger}:${path}`, { ledger, path, result });
+  const key = `${ledger}:${path}`;
+  if (unchanged && outcomes.get(key)?.result === result) return;
+  outcomes.set(key, { ledger, path, result });
   const errors: NonNullable<TuiSourceState["errors"]> = { ...state.errors };
   delete errors[ledger];
   const missing: string[] = [];
@@ -5579,7 +5633,7 @@ export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quot
 
   const excludedSource = (id: string): boolean => store.sourceScopes.isExcluded(id)
     || isSessionScopeExcluded(id, tuiReadModel(store).scopes, store.sessionParents);
-  const probeSource = async (epoch: number): Promise<void> => {
+  const probeSource = async (epoch: number, metadataChanged = false): Promise<void> => {
     const paths = store.sourceState.paths;
     if (!paths || disposed || epoch !== store.sourceEpoch) return;
     // Publish current read outcomes, not a pre/post-stat guess or an older
@@ -5588,9 +5642,10 @@ export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quot
     const unavailableSessions = store.sourceState.unavailableSessions
       ?.filter((id) => !excludedSource(id));
     const loading = historyAppliedGeneration < reloadGeneration || activityAppliedGeneration < activityReloadGeneration;
-    store.sourceState = { ...store.sourceState, unavailableSessions,
-      status: Object.keys(errors ?? {}).length ? "error" : loading ? "loading" : missing?.length ? "missing"
-        : unavailableSessions?.length ? "partial" : "ready" };
+    const status = Object.keys(errors ?? {}).length ? "error" : loading ? "loading" : missing?.length ? "missing"
+      : unavailableSessions?.length ? "partial" : "ready";
+    if (!metadataChanged && status === store.sourceState.status && unavailableSessions?.length === store.sourceState.unavailableSessions?.length) return;
+    store.sourceState = { ...store.sourceState, unavailableSessions, status };
     store.bump();
   };
 
@@ -5608,15 +5663,12 @@ export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quot
   const familyIDs = (): Set<string> => {
     const ids = new Set<string>();
     if (!selectedSessionID) return ids;
-    ids.add(selectedSessionID);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const [id, parent] of store.sessionParents) if (parent && ids.has(parent) && !ids.has(id)
-        && !excludedSource(id)) {
-        ids.add(id); changed = true;
-      }
-    }
+    const model = tuiReadModel(store);
+    model.adoptParents();
+    model.visitAffected([selectedSessionID], (id) => {
+      if (id !== selectedSessionID && excludedSource(id)) return false;
+      ids.add(id);
+    });
     return ids;
   };
   const watchSources = (): void => {
@@ -5702,16 +5754,19 @@ export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quot
         if (disposed || epoch !== store.sourceEpoch || serial !== selectionSerial) continue;
         if (queried) {
           const errors = { ...store.sourceState.errors }; delete errors.metadata;
-          store.sourceState = { ...store.sourceState, errors }; await probeSource(epoch);
+          store.sourceState = { ...store.sourceState, errors }; await probeSource(epoch, true);
         }
       }
     })().finally(() => { discovery = undefined; });
     return discovery;
   };
   const discoverNewFamily = (): void => {
-    if (discovery) {
-      if ([...familyIDs()].some((id) => !discovered.has(id))) discoveryDirty = true;
-    } else if ([...familyIDs()].some((id) => !discovered.has(id))) void discoverSources();
+    if (!(api as SourceApi)[sessionSourcePort]) return;
+    for (const id of familyIDs()) if (!discovered.has(id)) {
+      if (discovery) discoveryDirty = true;
+      else void discoverSources();
+      break;
+    }
   };
 
   const bindSource = (sessionID: string | undefined, directory: string | undefined): Promise<void> => {

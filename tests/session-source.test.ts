@@ -906,18 +906,14 @@ test("history and totals accept independent successes without masking the failed
   const f = host(base); f.setSession("root", base);
   const record = JSON.parse(await fs.readFile(paths.history, "utf8")) as HistoryRecord;
   record.messageID = "fresh-history"; record.tokens = { ...record.tokens, input: 99 };
-  const open = fs.open, handles: { mockRestore(): void }[] = [];
-  let failed: "history" | "totals" | undefined = "history", freshHistory = false;
+  const open = fs.open;
+  let failed: "history" | "totals" | undefined = "history";
   const spy = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof open>) => {
     const path = String(args[0]);
     if ((failed === "history" && path === paths.history) || (failed === "totals" && path === paths.totals)) {
       throw Object.assign(Error(`EIO: ${failed}`), { code: "EIO" });
     }
-    const file = await open(...args);
-    if (freshHistory && path === paths.history) {
-      handles.push(spyOn(file, "readFile").mockImplementation(async () => JSON.stringify(record) + "\n"));
-    }
-    return file;
+    return open(...args);
   });
   const warning = spyOn(console, "warn").mockImplementation(() => {});
   try {
@@ -929,17 +925,19 @@ test("history and totals accept independent successes without masking the failed
     failed = undefined; await reloadHistory(h.store, f.bridge.api, paths.history, paths.totals, 100);
     assert.equal(h.store.sourceState.status, "ready"); assert.deepEqual(h.store.sourceState.errors, {});
     const totals = h.store.totalsLedger;
-    failed = "totals"; freshHistory = true;
+    failed = "totals";
+    await fs.writeFile(paths.history + ".next", JSON.stringify(record) + "\n");
+    await fs.rename(paths.history + ".next", paths.history);
     await reloadHistory(h.store, f.bridge.api, paths.history, paths.totals, 100);
     assert.equal(h.store.diskRecords[0].messageID, "fresh-history"); assert.equal(h.store.diskRecords[0].tokens.input, 99);
     assert.equal(h.store.totalsLedger, totals, "totals EIO retains its last known same-source snapshot");
     assert.deepEqual(h.store.sourceState.loaded, { history: true, totals: true, runs: true });
     assert.equal(h.store.sourceState.errors?.history, undefined); assert.ok(h.store.sourceState.errors?.totals);
     assert.equal(h.store.sourceState.status, "error");
-    failed = undefined; freshHistory = false;
+    failed = undefined;
     await reloadHistory(h.store, f.bridge.api, paths.history, paths.totals, 100);
     assert.equal(h.store.sourceState.status, "ready"); assert.deepEqual(h.store.sourceState.errors, {});
-  } finally { await f.dispose(); for (const handle of handles.reverse()) handle.mockRestore(); spy.mockRestore(); warning.mockRestore(); }
+  } finally { await f.dispose(); spy.mockRestore(); warning.mockRestore(); }
 });
 
 test("a newer provisional copy never replaces exact history or LAST from another directory", async (t) => {

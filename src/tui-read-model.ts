@@ -69,8 +69,6 @@ export class TuiReadModel {
   private registryRevision = -1;
   private ledger?: TotalsLedger;
   private basis?: TotalsLedger;
-  private contributions = new Map<string, OpenContribution | true>();
-  private canonicalExcluded = new Set<string>();
   private deductions = new Map<string, OpenContribution>();
   private deducted = new Map<string, SessionDirectTotals>();
   private overlayTerms = new Map<string, DisplayTerm[]>();
@@ -338,9 +336,15 @@ export class TuiReadModel {
     return result;
   }
   private invalidate(id: string): void { this.invalidateMany([id]); }
-  visitAffected(ids: Iterable<string>, visit: (id: string) => void): void {
+  visitAffected(ids: Iterable<string>, visit: (id: string) => void | false): void {
     const pending = [...ids], seen = new Set<string>();
-    while (pending.length) { const id = pending.pop()!; if (seen.has(id)) continue; seen.add(id); this.counters.parentVisits++; visit(id); for (const child of this.children.get(id) ?? []) pending.push(child); }
+    for (let i = 0; i < pending.length; i++) {
+      const id = pending[i];
+      if (seen.has(id)) continue;
+      seen.add(id); this.counters.parentVisits++;
+      if (visit(id) === false) continue;
+      for (const child of this.children.get(id) ?? []) pending.push(child);
+    }
   }
   private invalidateMany(ids: Iterable<string>): void {
     const pending = [...ids], seen = new Set<string>();
@@ -420,26 +424,22 @@ export class TuiReadModel {
   private ensureLedger(): void {
     if (this.ledger === this.store.totalsLedger) return;
     this.ledger = this.store.totalsLedger; this.basis = projectTotalsGenerationBasis(this.ledger);
-    this.counters.ledgerBuilds++; this.contributions.clear(); this.canonicalExcluded.clear(); this.deductions.clear(); this.deducted.clear();
-    for (const table of [this.basis.settled, this.basis.open]) for (const [id, contribution] of Object.entries(table)) {
-      this.counters.canonicalContributionVisits++; this.counters.dictionaryEntriesCopied++;
-      this.contributions.set(id, contribution);
-      if (contribution !== true && contribution.excluded) this.canonicalExcluded.add(id);
-    }
-    for (const id of Object.keys(this.basis.messageScopes ?? {})) this.canonicalExcluded.add(id);
-    this.counters.dictionaryEntriesCopied += Object.keys(this.basis.sessions).length + Object.keys(this.basis.sessionScopes ?? {}).length
-      + Object.keys(this.basis.messageScopes ?? {}).length + Object.keys(this.basis.sessionAgents ?? {}).length;
+    this.counters.ledgerBuilds++; this.deductions.clear(); this.deducted.clear();
     this.overlayTerms.clear(); this.overlaySources.clear(); this.overlayTotals.clear();
     for (const id of this.store.optimistic.keys()) this.dirtyResponses.add(id);
     for (const id of this.window.keys()) this.dirtyResponses.add(id);
     for (const id of this.store.messageScopes.keys()) this.applyProof(id);
     this.dirty = true;
   }
-  excluded(id: string): boolean { this.ensureLedger(); return this.canonicalExcluded.has(id) || this.store.messageScopes.has(id); }
+  private canonicalExcluded(id: string): boolean {
+    const ledger = this.basis!, settled = own(ledger.settled, id);
+    return !!(own(ledger.messageScopes, id) || own(ledger.open, id)?.excluded || (settled && settled !== true && settled.excluded));
+  }
+  excluded(id: string): boolean { this.ensureLedger(); return this.store.messageScopes.has(id) || this.canonicalExcluded(id); }
   noteProof(id: string): void { this.ensureLedger(); this.applyProof(id); this.dirtyResponses.add(id); }
   private applyProof(id: string): void {
-    const contribution = this.contributions.get(id);
-    const next = !this.canonicalExcluded.has(id) && contribution && contribution !== true && this.store.messageScopes.has(id) ? contribution : undefined;
+    const contribution = own(this.basis!.open, id) ?? own(this.basis!.settled, id);
+    const next = !this.canonicalExcluded(id) && contribution && contribution !== true && this.store.messageScopes.has(id) ? contribution : undefined;
     const previous = this.deductions.get(id);
     if (previous === next) return;
     if (previous) this.accumulate(previous, -1);
@@ -531,9 +531,9 @@ export class TuiReadModel {
     this.proofIterator = undefined; this.blockedProof = undefined; this.proofScanNeeded = false;
     this.parents.discard();
     for (const map of [this.witnesses, this.children, this.roots, this.eligibility, this.conflicts, this.parked,
-      this.parentChanges, this.scopeChanges, this.contributions, this.deductions, this.deducted,
+      this.parentChanges, this.scopeChanges, this.deductions, this.deducted,
       this.overlayTerms, this.overlaySources, this.overlayTotals, this.window]) map.clear();
-    for (const set of [this.ancestryChecked, this.canonicalParentFacts, this.canonicalExcluded, this.dirtyResponses, this.invalidRoots, this.invalidScopes]) set.clear();
+    for (const set of [this.ancestryChecked, this.canonicalParentFacts, this.dirtyResponses, this.invalidRoots, this.invalidScopes]) set.clear();
     for (const id of Object.keys(this.scopes)) delete this.scopes[id];
     this.canonicalScopes = undefined; this.registry = undefined; this.ledger = undefined; this.basis = undefined;
     this.optimistic = undefined; this.index = undefined; this.indexRecords = undefined;
@@ -819,7 +819,7 @@ export class TuiActivitySelection {
     const accepted: T[] = [], affected = new Set<Execution>();
     // Feed the projector as each page is decoded, without materializing a
     // second event array or making another decoding pass for selection.
-    this.projector.ingestCanonical(this.selectCanonical(events, accepted, affected));
+    this.projector.ingestCanonical(this.selectCanonical(events, accepted, affected), !this.workProofs.size);
     if (accepted.length) {
       if (!this.rebuilding) for (const execution of affected) this.select(execution);
       if (append) this.counters.canonicalAppends++;
@@ -827,6 +827,7 @@ export class TuiActivitySelection {
     return accepted;
   }
   private *selectCanonical<T extends ActivityRef>(events: readonly T[], accepted: T[], affected: Set<Execution>) {
+    let previous: ActivityEvent | undefined, key = "";
     for (const ref of events) {
       const fact = activityValue(ref);
       // Reader facts are normalized controls. Preserve accepted conflicting
@@ -839,7 +840,8 @@ export class TuiActivitySelection {
       }
       let viewed = fact;
       if (fact.executionID) {
-        const key = executionKey(fact);
+        if (!previous || previous.sessionID !== fact.sessionID || previous.executionID !== fact.executionID) key = executionKey(fact);
+        previous = fact;
         let execution = this.executions.get(key);
         if (!execution && (this.retainedWorkExecutions.has(key) || this.pureProofs.has(key)
           || this.retiredReceipts.get(key)?.key.instanceID === fact.instanceID)) execution = this.activate(key);
