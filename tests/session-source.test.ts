@@ -13,7 +13,7 @@ import { createTotalsStorage } from "../src/totals-storage.js";
 import { parentProofPort, tuiReadModel, type ParentProofPort } from "../src/tui-read-model.js";
 import { sessionSourcePaths } from "../src/tui-source.js";
 import { createV2TuiBridge, type V2TuiContext } from "../src/tui-v2.js";
-import { buildSessionDetailsTree, createRuntimeStore, initializeTui, reloadActivity,
+import { buildSessionDetailsTree, createRuntimeStore, initializeTui, reloadActivity, tuiActivityDiagnostics,
   reloadHistory, taskWallTimeForSession, tuiActivityTimes, hasLiveTaskWallActivity, sourceStatusLabel } from "../src/tui.js";
 const { spyOn } = require("bun:test");
 
@@ -745,6 +745,40 @@ test("missing and unreadable sources expose state; browsing/disposal never write
     const h = (await initializeTui(broken.bridge.api, {}))!;
     assert.equal(h.store.sourceState.status, "error"); assert.ok(h.store.sourceState.errors?.totals);
   } finally { warning.mockRestore(); await broken.dispose(); }
+});
+
+test("V2 can register during a cold read and consume a concurrent append without discarding the prefix", async (t) => {
+  const base = await fixture(t), paths = await ledger(base, 11);
+  const f = host(base); f.setSession("root", base);
+  const gate = deferred(), entered = deferred(), open = fs.open;
+  let paused = false;
+  const handles: { mockRestore(): void }[] = [];
+  const spy = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof open>) => {
+    const file = await open(...args);
+    if (!paused && String(args[0]) === paths.runs) {
+      const read = file.read.bind(file);
+      handles.push(spyOn(file, "read").mockImplementation(async (...args: any[]) => {
+        const result = await (read as any)(...args);
+        if (!paused) { paused = true; entered.resolve(); await gate.promise; }
+        return result;
+      }));
+    }
+    return file;
+  });
+  try {
+    const h = (await initializeTui(f.bridge.api, {}, undefined, false))!;
+    await entered.promise;
+    assert.equal(h.store.sourceState.status, "loading");
+    assert.equal(f.slots.length, 1);
+    await fs.appendFile(paths.runs, JSON.stringify({ kind: "parent", sessionID: "child", parentSessionID: "root", timestamp: 120 }) + "\n");
+    // Let the watch notification arrive while the descriptor is still open.
+    await new Promise(resolve => setTimeout(resolve, 80));
+    gate.resolve(); await h.settled();
+    await eventually(() => h.store.activityEvents.length === 3, "follow-up reads the appended tail");
+    assert.equal(tuiActivityDiagnostics(h.store).staleReads, 0);
+    assert.equal(tuiActivityDiagnostics(h.store).canonicalResets, 1);
+    assert.equal(tuiActivityTimes(h.store, "root").directMilliseconds, 11);
+  } finally { gate.resolve(); await f.dispose(); for (const handle of handles) handle.mockRestore(); spy.mockRestore(); }
 });
 
 test("disposal fences a pending source fd read and a pending metadata sync", async (t) => {

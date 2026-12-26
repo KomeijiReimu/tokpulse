@@ -48,6 +48,7 @@ import {
   resolveRootSessionID,
 } from "./activity.js";
 import type { ActivityEvent, ActivityReplay, ActivityProjector, ActivityTimes } from "./activity.js";
+import { type ActivityArchive, activityRef, activityValue, parentFacts, type ActivityRef } from "./activity-archive.js";
 import { type CompletionUpdate, type ContentMetadataCache, type ContentProgress, type MeasuredHistoryRecord, type SpeedContribution, cachePartSnapshot, cachedContentProgress, coerceCompletionUpdate, coerceSpeedContribution, coerceSpeedTotals, contentSpeedObservations, createContentMetadataCache, earliestFirstOutput, isNewerCompletionUpdate, measureRecordSpeed, mergeRecordSpeed, sameSpeedContribution, updateSpeedTotals } from './statistics.js';
 import { applyFirstResponseSignal, createContentProgress, mergeContentProgress, noteStepIdentity, selectSpeedMeasurement, taintContentProgress, thinkingFirstResponseSignal } from "./statistics.js";
 import { type ObservationQuality, type ReceiveClockContext } from "./statistics.js";
@@ -89,7 +90,7 @@ const recordQualityByObject = new WeakMap<object, RecordQuality>();
 // interval mathematics; canonical reload replaces matching optimistic facts.
 type TuiActivity = {
   selection: TuiActivitySelection;
-  projector: ActivityProjector; canonical: readonly ActivityEvent[]; overlay: Map<string, ActivityEvent>;
+  projector: ActivityProjector; canonical: readonly ActivityRef[]; overlay: Map<string, ActivityEvent>;
   instanceID: string; sequence: number; known: Set<string>;
   candidates: Set<string>;
   runtimeEpochs: Map<string, string>;
@@ -104,20 +105,19 @@ function tuiActivity(store: RuntimeStore): TuiActivity {
   let value = tuiActivities.get(store);
   if (!value) {
     const selection = new TuiActivitySelection(store);
-    value = { selection, get projector() { return selection.projector; }, canonical: store.activityEvents, overlay: selection.overlay, instanceID: randomUUID(), sequence: 0,
+    value = { selection, get projector() { return selection.projector; }, canonical: store.activityRefs, overlay: selection.overlay, instanceID: randomUUID(), sequence: 0,
       known: selection.known, candidates: new Set(), runtimeEpochs: new Map(), partialSessions: new Set(), executions: new Map(), currentExecutions: new Map(), scopes: Object.create(null), scopeKey: "" };
     tuiActivities.set(store, value);
-    if (store.activityEvents.length) replaceActivityProjection(store, value);
+    if (store.activityRefs.length) replaceActivityProjection(store, value);
   }
-  if (value.canonical !== store.activityEvents) replaceActivityProjection(store, value);
+  if (value.canonical !== store.activityRefs) replaceActivityProjection(store, value);
   value.selection.patch();
   return value;
 }
 function replaceActivityProjection(store: RuntimeStore, value: TuiActivity): void {
-  value.canonical = store.activityEvents;
-  tuiReadModel(store).canonicalParents(store.activityEvents, true);
-  value.selection.reset(store.activityEvents);
-  for (const fact of store.activityEvents) value.known.add(fact.sessionID);
+  value.canonical = store.activityRefs;
+  tuiReadModel(store).canonicalParents(parentFacts(store.activityRefs), true);
+  value.selection.reset(store.activityRefs);
 }
 export function recordTuiActivityFact(store: RuntimeStore, input: ObjectRecord, event: CompatibleEvent = {}): boolean {
   if (store.disposed) return false;
@@ -197,6 +197,7 @@ export function tuiActivityTimes(store: RuntimeStore, sessionID: string, now = D
 export function tuiActivityDiagnostics(store: RuntimeStore) {
   const value = tuiActivity(store);
   return { ...value.selection.diagnostics(),
+    archiveBytes: [...snapshotsFor(store).runs.values()].reduce((n, snapshot) => n + snapshot.archive.bytes, 0),
     activeCandidates: value.candidates.size,
     compactContributions: [...store.sessionRuntime.values()].reduce((sum, runtime) => sum + (retiredContributions.get(runtime)?.size ?? 0), 0),
     activeResponses: store.active.size, optimisticResponses: store.optimistic.size,
@@ -709,6 +710,7 @@ export interface RuntimeStore {
   focusSessionID?: string;
   pulseExpanded: boolean;
   historyGeneration: number;
+  activityRefs: ActivityRef[];
   activityEvents: ActivityEvent[];
   activityGeneration: number;
   revision: () => number;
@@ -2411,7 +2413,7 @@ export function taskWallTimeForSession(
   now = Date.now(),
 ): number | undefined {
   if (!sessionID || !scopeEligible(store, sessionID)) return undefined;
-  if (tuiActivities.has(store) || (store.activityEvents.length && store.taskRuns.size === 0)) {
+  if (tuiActivities.has(store) || (store.activityRefs.length && store.taskRuns.size === 0)) {
     const value = tuiActivity(store);
     const root = activityRootSessionID(store, sessionID);
     if (!value.selection.knownRoot(root) && !store.taskRuns.has(root)) return undefined;
@@ -3351,7 +3353,7 @@ type SourceReadOutcome = "loaded" | "missing" | { error: string };
 type SourceSnapshots = {
   history: Map<string, HistoryRecord[]>;
   totals: Map<string, TotalsLedger>;
-  runs: Map<string, { cursor?: ActivityReadCursor; events: ActivityEvent[] }>;
+  runs: Map<string, { cursor?: ActivityReadCursor; archive: ActivityArchive }>;
   runPaths: string[];
   outcomes: Map<string, { ledger: keyof TuiSourcePaths; path: string; result: SourceReadOutcome }>;
 };
@@ -3495,16 +3497,16 @@ export async function reloadActivity(
   model.bindProof((api as TuiPluginApi & { [parentProofPort]?: ParentProofPort })[parentProofPort]);
   const snapshots = snapshotsFor(store), paths = physicalPaths(path);
   try {
-    const reads = await Promise.all(paths.map(async (file) => {
-      try { return { file, delta: await readActivityDelta(file, snapshots.runs.get(file)?.cursor) }; }
-      catch (error) { return { file, error }; }
-    }));
-    if (
-      store.disposed
-      || sourceEpoch !== store.sourceEpoch
-      || generation !== store.activityGeneration
-      || token !== selection.readToken
-    ) { selection.counters.staleReads++; return false; }
+    // A move can pull in several large ledgers. Keep only one parser and
+    // its temporary dedupe table live at once; publish the batch together.
+    const reads: { file: string; delta?: Awaited<ReturnType<typeof readActivityDelta>>; error?: unknown }[] = [];
+    for (const file of paths) {
+      try { reads.push({ file, delta: await readActivityDelta(file, snapshots.runs.get(file)?.cursor, true) }); }
+      catch (error) { reads.push({ file, error }); }
+      if (store.disposed || sourceEpoch !== store.sourceEpoch || generation !== store.activityGeneration || token !== selection.readToken) {
+        selection.counters.staleReads++; return false;
+      }
+    }
     let reset = JSON.stringify(paths) !== JSON.stringify(snapshots.runPaths);
     const added: ActivityEvent[] = [];
     let succeeded = false;
@@ -3522,13 +3524,12 @@ export async function reloadActivity(
       sourceReadResult(store, "runs", "loaded", read.file);
       if (delta.mode === "unchanged") continue;
       if (delta.mode === "reset") {
-        reset = true; snapshots.runs.set(read.file, { cursor: delta.cursor, events: Array.from(delta.events) });
+        reset = true;
+        snapshots.runs.set(read.file, { cursor: delta.cursor, archive: delta.archive! });
       } else {
         const snapshot = snapshots.runs.get(read.file)!;
-        for (const fact of delta.events) {
-          snapshot.events.push(fact);
-          if (!reset) added.push(fact);
-        }
+        snapshot.archive.append(delta.events);
+        if (!reset) for (const fact of delta.events) added.push(fact);
         snapshot.cursor = delta.cursor;
       }
     }
@@ -3536,22 +3537,24 @@ export async function reloadActivity(
     if (!reset && !added.length) return !selection.retryNeeded;
     // The selector already deduplicates normalized facts by their entire payload.
     // Reuse its result instead of serializing and indexing the whole ledger twice.
-    const events = !reset ? added : paths.length === 1 ? snapshots.runs.get(paths[0])!.events
-      : paths.flatMap((file) => snapshots.runs.get(file)?.events ?? []);
+    const events: ActivityRef[] = reset ? [] : added;
     // Keep the physical boundary for ancestry: append order is meaningful
     // within a ledger, but the order of a session's directories is not.
     for (const [index, read] of reads.entries()) {
-      const facts = reset ? snapshots.runs.get(read.file)?.events : read.delta?.events;
-      model.canonicalParents(facts ?? [], reset && index === 0, read.file);
+      const facts = reset ? snapshots.runs.get(read.file)?.archive.refs ?? [] : read.delta?.events ?? [];
+      model.canonicalParents(parentFacts(facts), reset && index === 0, read.file);
+      if (reset) for (const fact of facts) events.push(fact);
     }
-    let accepted: readonly ActivityEvent[];
+    let accepted: readonly ActivityRef[];
     if (reset) {
-      accepted = store.activityEvents = selection.reset(events);
-      value.canonical = store.activityEvents;
+      value.canonical = store.activityRefs = selection.reset(events);
+      accepted = store.activityRefs;
       selection.counters.canonicalArrayCopies += accepted.length;
     } else {
-      selection.patch(); accepted = selection.addCanonical(events);
-      for (const fact of accepted) store.activityEvents.push(fact);
+      selection.patch();
+      const appended = selection.addCanonical(added);
+      for (const fact of appended) store.activityRefs.push(activityRef(fact));
+      accepted = appended;
     }
     selection.patch();
     store.activityGeneration = generation;
@@ -3674,6 +3677,8 @@ export function createRuntimeStore(maxRecords: number, observedSince = Date.now(
   return createRoot((disposeSignals): RuntimeStore => {
     const [revision, setRevision] = createSignal(0);
     const [clockRevision, setClockRevision] = createSignal(0);
+    let view: WeakRef<ActivityEvent[]> | undefined;
+    let viewed: WeakRef<ActivityRef[]> | undefined;
     const store: RuntimeStore = {
       sourceEpoch: 0,
       sourceState: { status: "waiting-metadata", epoch: 0, live: false },
@@ -3693,7 +3698,22 @@ export function createRuntimeStore(maxRecords: number, observedSince = Date.now(
       messageScopes: new Map(),
       totalsLedger: emptyTotalsLedger(),
       lastCompletedBySession: new Map<string, LastCompletedSnapshot>(),
-      activityEvents: [],
+      activityRefs: [],
+      // The raw event view is for explicit inspection/restoration, not normal
+      // rendering. Don't pin expanded history after a caller releases it.
+      get activityEvents() {
+        const prior = view?.deref();
+        if (viewed?.deref() === this.activityRefs && prior?.length === this.activityRefs.length) return prior;
+        viewed = new WeakRef(this.activityRefs);
+        const events = this.activityRefs.map(activityValue);
+        view = new WeakRef(events);
+        return events;
+      },
+      set activityEvents(events: ActivityEvent[]) {
+        this.activityRefs = events;
+        viewed = new WeakRef(events);
+        view = new WeakRef(events);
+      },
       activityGeneration: 0,
       pulseExpanded: false,
       historyGeneration: 0,
@@ -5441,7 +5461,7 @@ export interface TuiRuntimeHandle {
   settled(): Promise<void>;
 }
 
-export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quota?: QuotaClient): Promise<TuiRuntimeHandle | undefined> => {
+export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quota?: QuotaClient, waitForSource = true): Promise<TuiRuntimeHandle | undefined> => {
   const options = resolveOptions(rawOptions);
   if (!options.enabled) return;
 
@@ -5497,7 +5517,7 @@ export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quot
         const generation = activityReloadGeneration;
         if (activityReloadTimer !== undefined) clearTimeout(activityReloadTimer);
         activityReloadTimer = undefined;
-        const applied = await reloadActivity(store, api, runsPath, generation);
+        const applied = await reloadActivity(store, api, runsPath);
         if (generation !== activityReloadGeneration) continue;
         if (!applied && tuiActivity(store).selection.retryNeeded && !disposed) {
           // Retry an actually rejected FD snapshot, not a quiet-window guess.
@@ -5545,8 +5565,10 @@ export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quot
 
   const scheduleActivityReload = (): void => {
     if (disposed || !runsPath) return;
+    // An append requests a follow-up, not invalidation of the captured EOF.
+    // Only rebinding the source advances store.activityGeneration. Otherwise
+    // a busy writer can force a full cold read on every notification.
     activityReloadGeneration += 1;
-    store.activityGeneration = activityReloadGeneration;
     if (activityReloadTimer !== undefined || activityDrain) return;
     const sourceEpoch = store.sourceEpoch;
     activityReloadTimer = setTimeout(() => {
@@ -5999,9 +6021,12 @@ export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quot
   const initialSidebar = sidebarSessionID();
   const initialRoute = initialSidebar ? undefined : api.route.current;
   const initialSelection = selectSession(initialSidebar ?? routeSessionID(initialRoute && "params" in initialRoute ? initialRoute.params : undefined));
-  // Unknown metadata must not block plugin registration or make an empty launch
-  // directory look authoritative. A later fenced sync can bind the first source.
-  if (store.sourceState.paths) await initialSelection;
+  // V2 registers the UI, live overlay and cleanup before waiting on disk or
+  // descendant RPCs. The existing loading state stays visible until settled.
+  if (waitForSource && store.sourceState.paths) await initialSelection;
+  else void initialSelection.catch((error) => {
+    if (!disposed) warnWithToast(api, "Could not load session statistics", error);
+  });
   return { store, selectSession, settled: () => metadataJob?.promise ?? discovery ?? sourceSettled };
 };
 
@@ -6015,7 +6040,7 @@ const plugin = {
       try {
         const quota = createQuotaClient(context);
         bridge.api.lifecycle.onDispose(quota.dispose);
-        await initializeTui(bridge.api, context.options, quota);
+        await initializeTui(bridge.api, context.options, quota, false);
       }
       catch (error) { await bridge.dispose(); throw error; }
       return () => bridge.dispose();

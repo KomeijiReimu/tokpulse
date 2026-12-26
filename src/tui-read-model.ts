@@ -1,6 +1,7 @@
 /** Private display-only state. No runtime import back into tui; no interval math. */
 import type { RuntimeStore } from "./tui.js";
-import { createActivityProjector, activityProjectionDiagnostics, compareActivityEvents, type ActivityEvent, type ActivityProjector, type ActivityStreamKey, type ActivityStreamUpdate } from "./activity.js";
+import { activityRef, activityValue, type ActivityRef } from "./activity-archive.js";
+import { ActivityFactSet, createActivityProjector, activityProjectionDiagnostics, compareActivityEvents, type ActivityEvent, type ActivityProjector, type ActivityStreamKey, type ActivityStreamUpdate } from "./activity.js";
 import type { ActivityReadCursor } from "./runs-storage.js";
 import type { HistoryRecord, TokenCounts } from "./core.js";
 import type { SpeedContribution } from "./statistics.js";
@@ -281,11 +282,11 @@ export class TuiReadModel {
     if (winner) this.parents.set(id, winner.parent); else this.parents.delete(id);
     return had !== this.parents.has(id) || before !== this.parents.get(id);
   }
-  // Retain only normalized-control signatures, not event objects. A replayed
+  // Share normalized ledger facts rather than serializing them. A replayed
   // old fact is not a new parent observation, even in a later reader batch.
   // Full semantics (rather than an ID or parent value) preserve corrections.
-  private readonly canonicalParentFacts = new Set<string>();
-  canonicalParents(events: readonly ActivityEvent[], reset: boolean, file?: string): void {
+  private readonly canonicalParentFacts = new ActivityFactSet();
+  canonicalParents(events: Iterable<ActivityEvent>, reset: boolean, file?: string): void {
     if (this.disposed || this.store.disposed) return;
     this.batchDepth++;
     if (reset) {
@@ -295,9 +296,7 @@ export class TuiReadModel {
       }
     }
     for (const fact of events) if (fact.kind === "parent" || typeof fact.parentSessionID === "string") {
-      const signature = canonicalFactSignature(fact);
-      if (this.canonicalParentFacts.has(signature)) continue;
-      this.canonicalParentFacts.add(signature);
+      if (!this.canonicalParentFacts.add(fact)) continue;
       this.counters.parentVisits++;
       this.observeParent(fact.sessionID, { parent: fact.parentSessionID || null, origin: "canonical", file,
         identity: fact.sourceEventID ?? fact.eventID, sourceEpoch: fact.instanceID, sourceSequence: fact.sourceSequence });
@@ -569,15 +568,16 @@ const workBoundary = (fact: WorkFact) => JSON.stringify([fact.phase, fact.timest
 const positive = (scope: CompactScopeEvidence) => scope.sourceScope === "magic-message" || scope.sourceScope === "magic-session";
 const boundaryIdentity = (fact: ActivityEvent) => JSON.stringify([fact.kind, fact.timestamp,
   fact.kind === "lifecycle" ? fact.state : fact.kind === "work" ? [fact.source, fact.workID, fact.stepID, fact.phase] : fact.kind === "execution-scope" ? [fact.classification, fact.coverage] : fact.parentSessionID]);
-// Keep parent metadata acceptance identical to the existing selector's full
-// normalized-fact dedupe, separate from source/business confirmation identity.
-const canonicalFactSignature = (fact: ActivityEvent): string => JSON.stringify(fact);
 const streamKey = (fact: ActivityStreamKey) => JSON.stringify([fact.sessionID, fact.instanceID, fact.executionID ?? null]);
 const executionKey = (fact: ActivityEvent) => JSON.stringify([fact.sessionID, fact.executionID ?? `legacy:${fact.instanceID}`]);
-type Stream = { key: ActivityStreamKey; facts: Map<string, ActivityEvent>; hidden: boolean; retired: boolean; canonical: boolean; lastObserved: number };
+// Live identities are strings. A live-first stream can also receive canonical
+// facts, kept in arrival order for whole-stream replacement on freeze.
+type Stream = { key: ActivityStreamKey; facts: Map<string | number, ActivityEvent>; hidden: boolean; retired: boolean; canonical: boolean; lastObserved: number };
 type Execution = { canonical: Map<string, boolean>; live: Map<string, boolean>; canonicalMissing: number; liveMissing: number;
   canonicalStreams: Set<string>; liveStreams: Set<string>; closed: boolean; retired: boolean; pure: boolean;
+  history?: ActivityRef[]; rawWorks?: Map<string, WorkFact[]>;
   key: string; canonicalBoundaries: Map<string, string>; canonicalReceipts: Map<string, string>; liveBoundaries: Map<string, string> };
+type RetiredReceipt = { key: ActivityStreamKey; lastObserved: number; confirmedPrefix: number };
 type WorkProof = { scope: CompactScopeEvidence; boundaries: Set<string>; receipts: Map<string, { boundary: string; source: string }>; confirmed: boolean };
 type PureProof = { timestamp: number; receipt: Map<string, string>; missing: number; confirmed: boolean };
 type LegacySummary = { latest?: ActivityEvent; earliestActive?: ActivityEvent; stable: boolean };
@@ -588,17 +588,21 @@ export class TuiActivitySelection {
   projector: ActivityProjector = createActivityProjector();
   readonly overlay = new Map<string, ActivityEvent>();
   readonly known = new Set<string>();
-  readonly canonicalIDs = new Set<string>();
+  readonly canonicalIDs = new ActivityFactSet();
   readonly legacy = new Map<string, Map<string, LegacySummary>>();
   cursor?: ActivityReadCursor;
   readToken = 0;
   retryNeeded = false;
   readonly counters = { liveAccepted: 0, canonicalIngested: 0, canonicalSessionAssignments: 0, canonicalResets: 0, canonicalAppends: 0, canonicalDuplicates: 0,
-    confirmationVisits: 0, selectorChanges: 0, coldStreamRepairs: 0, coldRepairFacts: 0, replayCalls: 0,
+    confirmationVisits: 0, hydratedCanonicalFacts: 0, selectorChanges: 0, coldStreamRepairs: 0, coldRepairFacts: 0, replayCalls: 0,
     canonicalArrayCopies: 0, readRetries: 0, staleReads: 0, pureReceiptCopies: 0, pureReceiptEntries: 0 };
   private streams = new Map<string, Stream>();
-  private streamsBySession = new Map<string, Set<string>>();
+  private legacyStreams = new Map<string, Set<string>>();
   private executions = new Map<string, Execution>();
+  // Disjoint from executions: history needs only ordered references until a
+  // live observation (or proof retained across reset) needs confirmation.
+  private deferred = new Map<string, ActivityRef | ActivityRef[]>();
+  private retiredReceipts = new Map<string, RetiredReceipt>();
   private liveSeen = new Set<string>();
   private canonicalSessions = new Set<string>();
   private previousMetrics: Record<string, number> = {};
@@ -607,28 +611,72 @@ export class TuiActivitySelection {
   private rebuilding = false;
   private disposed = false;
   private workProofs = new Map<string, WorkProof>();
-  private rawWorks = new Map<string, Map<string, WorkFact>>();
+  private retainedWorkExecutions = new Set<string>();
+  private indexedWorks = 0;
   private appliedWorkScopes = new WeakMap<WorkFact, string>();
   private pureProofs = new Map<string, PureProof>();
   constructor(readonly store: RuntimeStore) {}
-  private stream(fact: ActivityEvent, canonical: boolean): Stream {
+  private activate(key: string): Execution {
+    const current = this.executions.get(key);
+    if (current) return current;
+    const history = this.deferred.get(key);
+    const refs = Array.isArray(history) ? history : history ? [history] : [];
+    const execution: Execution = { key, canonical: new Map(), live: new Map(), canonicalMissing: 0, liveMissing: 0,
+      history: this.retainedWorkExecutions.has(key) || this.pureProofs.has(key) ? undefined : refs,
+      canonicalBoundaries: new Map(), canonicalReceipts: new Map(), liveBoundaries: new Map(),
+      canonicalStreams: new Set(), liveStreams: new Set(), closed: false, retired: false, pure: false };
+    this.executions.set(key, execution);
+    this.deferred.delete(key);
+    const retired = this.retiredReceipts.get(key);
+    if (retired) {
+      this.retiredReceipts.delete(key);
+      const id = streamKey(retired.key);
+      execution.retired = true;
+      execution.liveStreams.add(id);
+      this.streams.set(id, { key: retired.key, lastObserved: retired.lastObserved, facts: new Map(), hidden: true, retired: true, canonical: false });
+    }
+    this.counters.hydratedCanonicalFacts += refs.length;
+    for (let i = 0; i < refs.length; i++) {
+      this.indexCanonical(activityValue(refs[i]), execution);
+      // Only the matched prefix is a receipt of what was observed live. A
+      // later disk correction must still disagree until the live side agrees.
+      if (i + 1 === retired?.confirmedPrefix) {
+        execution.live = new Map(execution.canonical);
+        execution.liveBoundaries = new Map(execution.canonicalBoundaries);
+        execution.liveMissing = 0;
+      }
+    }
+    return execution;
+  }
+  private stream(fact: ActivityEvent, canonical: boolean, execution?: Execution): Stream {
     const id = streamKey(fact);
     let stream = this.streams.get(id);
-    if (!stream) { stream = { key: { sessionID: fact.sessionID, instanceID: fact.instanceID, executionID: fact.executionID }, facts: new Map(), hidden: false, retired: false, canonical, lastObserved: fact.timestamp }; this.streams.set(id, stream);
-      let ids = this.streamsBySession.get(fact.sessionID); if (!ids) this.streamsBySession.set(fact.sessionID, ids = new Set()); ids.add(id);
+    if (!stream) { stream = { key: { sessionID: fact.sessionID, instanceID: fact.instanceID, executionID: fact.executionID }, facts: new Map(), hidden: false, retired: false,
+        canonical: canonical || (!execution && !!this.legacy.get(fact.sessionID)?.has(fact.instanceID)), lastObserved: fact.timestamp }; this.streams.set(id, stream);
+      if (!execution) {
+        let ids = this.legacyStreams.get(fact.sessionID); if (!ids) this.legacyStreams.set(fact.sessionID, ids = new Set()); ids.add(id);
+      }
     }
-    if (fact.executionID) {
-      const key = executionKey(fact);
-      let execution = this.executions.get(key);
-      if (!execution) { execution = { key, canonical: new Map(), live: new Map(), canonicalMissing: 0, liveMissing: 0, canonicalBoundaries: new Map(), canonicalReceipts: new Map(), liveBoundaries: new Map(),
-        canonicalStreams: new Set(), liveStreams: new Set(), closed: false, retired: false, pure: false }; this.executions.set(key, execution); }
+    if (execution) {
       (canonical ? execution.canonicalStreams : execution.liveStreams).add(id);
+      if (execution.liveStreams.size > 1 || (execution.liveStreams.has(id) && execution.canonicalStreams.has(id))) execution.history = undefined;
     }
     return stream;
   }
-  private confirm(fact: ActivityEvent, canonical: boolean): void {
-    if (!fact.executionID) return;
-    const execution = this.executions.get(executionKey(fact))!;
+  private indexCanonical(fact: ActivityEvent, execution: Execution): void {
+    const stream = this.stream(fact, true, execution);
+    if (!stream.canonical) stream.facts.set(this.counters.canonicalIngested, fact);
+    this.confirm(fact, true, execution);
+    if (fact.kind === "work") {
+      const key = workKey(fact);
+      const works = execution.rawWorks ??= new Map<string, WorkFact[]>();
+      let raw = works.get(key);
+      if (!raw) { works.set(key, raw = []); this.indexedWorks++; }
+      raw.push(fact);
+      this.confirmWork(key, execution);
+    }
+  }
+  private confirm(fact: ActivityEvent, canonical: boolean, execution: Execution): void {
     const identity = activityIdentity(fact), boundaries = canonical ? execution.canonicalBoundaries : execution.liveBoundaries;
     const before = this.missingIdentity(execution, identity);
     const pure = this.pureProofs.get(execution.key), previous = boundaries.get(identity), next = boundaryIdentity(fact);
@@ -639,6 +687,7 @@ export class TuiActivitySelection {
     if (fact.kind === "execution-scope") {
       if (!canonical) {
         execution.pure = true;
+        execution.history = undefined;
         if (this.rebuilding && this.pureProofs.has(execution.key)) return;
         const receipt = new Map(execution.liveBoundaries);
         this.counters.pureReceiptCopies++; this.counters.pureReceiptEntries += receipt.size;
@@ -662,15 +711,16 @@ export class TuiActivitySelection {
   }
   private projectedWork(fact: WorkFact): WorkFact {
     const proof = this.workProofs.get(workKey(fact));
-    const scope = proof ? mergeScopeEvidence(fact.measurementScope, proof.scope) : fact.measurementScope;
+    if (!proof) return fact;
+    const scope = mergeScopeEvidence(fact.measurementScope, proof.scope);
     this.appliedWorkScopes.set(fact, JSON.stringify(scope));
-    return proof ? { ...fact, measurementScope: scope } : fact;
+    return { ...fact, measurementScope: scope };
   }
   private confirmWork(key: string, execution?: Execution): void {
-    const proof = this.workProofs.get(key), raw = this.rawWorks.get(key);
+    const proof = this.workProofs.get(key), raw = execution?.rawWorks?.get(key);
     if (!proof) return;
     const confirmed = new Set<string>(), available = new Set<string>();
-    for (const fact of raw?.values() ?? []) {
+    for (const fact of raw ?? []) {
       available.add(workBoundary(fact));
       if (positive(fact.measurementScope) && JSON.stringify(mergeScopeEvidence(fact.measurementScope, proof.scope)) === JSON.stringify(fact.measurementScope)) confirmed.add(workBoundary(fact));
     }
@@ -686,19 +736,37 @@ export class TuiActivitySelection {
       if (pending && (source?.retired || !source?.facts.has(identity))) this.overlay.delete(identity);
     }
   }
-  private refineWork(fact: WorkFact): void {
+  private refineWork(fact: WorkFact, execution: Execution): void {
     if (!positive(fact.measurementScope)) return;
     const key = workKey(fact), proof = this.workProofs.get(key) ?? { scope: fact.measurementScope, boundaries: new Set(), receipts: new Map(), confirmed: false };
     proof.scope = mergeScopeEvidence(proof.scope, fact.measurementScope); proof.boundaries.add(workBoundary(fact));
     proof.receipts.set(activityIdentity(fact), { boundary: workBoundary(fact), source: boundaryIdentity(fact) });
     this.workProofs.set(key, proof);
+    this.retainedWorkExecutions.add(execution.key);
+    execution.history = undefined;
     const changes: ActivityEvent[] = [];
-    for (const raw of this.rawWorks.get(key)?.values() ?? []) {
+    for (const raw of execution.rawWorks?.get(key) ?? []) {
       const scope = mergeScopeEvidence(raw.measurementScope, proof.scope);
-      if (this.appliedWorkScopes.get(raw) !== JSON.stringify(scope)) changes.push(this.projectedWork(raw));
+      if ((this.appliedWorkScopes.get(raw) ?? JSON.stringify(raw.measurementScope)) !== JSON.stringify(scope)) changes.push(this.projectedWork(raw));
     }
     if (changes.length) this.projector.ingest(changes);
-    this.confirmWork(key, this.executions.get(executionKey(fact))!);
+    this.confirmWork(key, execution);
+  }
+  private compact(execution: Execution): void {
+    // The canonical prefix reconstructs both sides exactly only after mutual
+    // confirmation. Shared streams, multiple live epochs and retained proofs
+    // need additional state and have already discarded their history array.
+    if (!execution.history?.length || execution.liveMissing !== 0 || execution.liveStreams.size !== 1) return;
+    const id = execution.liveStreams.values().next().value!;
+    const stream = this.streams.get(id)!;
+    if (!stream.retired || execution.canonicalStreams.has(id)) return;
+    for (const identity of execution.live.keys()) if (this.overlay.has(identity)) return;
+    this.retiredReceipts.set(execution.key, { key: stream.key, lastObserved: stream.lastObserved, confirmedPrefix: execution.history.length });
+    this.deferred.set(execution.key, execution.history);
+    this.indexedWorks -= execution.rawWorks?.size ?? 0;
+    this.executions.delete(execution.key);
+    this.streams.delete(id);
+    for (const canonical of execution.canonicalStreams) this.streams.delete(canonical);
   }
   private select(execution: Execution): void {
     const updates: ActivityStreamUpdate[] = [];
@@ -714,7 +782,7 @@ export class TuiActivitySelection {
     if (retire) for (const id of execution.liveStreams) {
       const stream = this.streams.get(id)!;
       if (stream.retired) continue;
-      for (const identity of stream.facts.keys()) this.overlay.delete(identity);
+      for (const identity of stream.facts.keys()) if (typeof identity === "string") this.overlay.delete(identity);
       if (!execution.canonicalStreams.has(id)) {
         stream.facts.clear(); stream.retired = true; stream.hidden = true;
         updates.push({ key: stream.key, mode: "replace", events: [] });
@@ -722,13 +790,14 @@ export class TuiActivitySelection {
       execution.retired = true;
     }
     if (updates.length) { this.counters.selectorChanges += updates.length; this.projector.updateStreams(updates); }
+    if (retire) this.compact(execution);
   }
-  reset(events: readonly ActivityEvent[]): ActivityEvent[] {
+  reset<T extends ActivityRef>(events: readonly T[]): T[] {
     if (this.disposed) return [];
     for (const [key, count] of Object.entries(activityProjectionDiagnostics(this.projector))) this.previousMetrics[key] = (this.previousMetrics[key] ?? 0) + count;
     this.projector = createActivityProjector(); this.counters.canonicalResets++;
-    this.canonicalIDs.clear(); this.canonicalSessions.clear(); this.known.clear(); this.knownRoots.clear(); this.rootBySID.clear(); this.legacy.clear(); this.streams.clear(); this.streamsBySession.clear(); this.executions.clear();
-    this.rawWorks.clear(); this.appliedWorkScopes = new WeakMap();
+    this.canonicalIDs.clear(); this.canonicalSessions.clear(); this.known.clear(); this.knownRoots.clear(); this.rootBySID.clear(); this.legacy.clear(); this.streams.clear(); this.legacyStreams.clear(); this.executions.clear();
+    this.deferred.clear(); this.retiredReceipts.clear(); this.indexedWorks = 0; this.appliedWorkScopes = new WeakMap();
     for (const proof of this.workProofs.values()) proof.confirmed = false;
     for (const proof of this.pureProofs.values()) { proof.confirmed = false; proof.missing = 0; }
     // Rebuild only on a real canonical reset. Unconfirmed live observations keep
@@ -745,31 +814,55 @@ export class TuiActivitySelection {
     for (const execution of this.executions.values()) this.select(execution);
     return accepted;
   }
-  addCanonical(events: readonly ActivityEvent[], append = true): ActivityEvent[] {
+  addCanonical<T extends ActivityRef>(events: readonly T[], append = true): T[] {
     if (this.disposed) return [];
-    const accepted: ActivityEvent[] = [], affected = new Set<Execution>();
-    for (const fact of events) {
-      // Reader facts are normalized controls. Preserve accepted conflicting
-      // payloads/late scope refinements even when an explicit ID is reused.
-      // Source confirmation below still uses the separate business identity.
-      const identity = canonicalFactSignature(fact);
-      if (this.canonicalIDs.has(identity)) { this.counters.canonicalDuplicates++; continue; }
-      this.canonicalIDs.add(identity); accepted.push(fact); this.counters.canonicalIngested++;
-      if (!this.canonicalSessions.has(fact.sessionID)) { this.canonicalSessions.add(fact.sessionID); this.counters.canonicalSessionAssignments++; }
-      this.stream(fact, true).facts.set(identity, fact); this.noteKnown(fact.sessionID); this.confirm(fact, true);
-      if (fact.kind === "work") {
-        const key = workKey(fact); let raw = this.rawWorks.get(key); if (!raw) this.rawWorks.set(key, raw = new Map());
-        raw.set(identity, fact); this.confirmWork(key, this.executions.get(executionKey(fact))!);
-      }
-      if (fact.executionID) affected.add(this.executions.get(executionKey(fact))!);
-      else this.summarizeLegacy(fact);
-    }
+    const accepted: T[] = [], affected = new Set<Execution>();
+    // Feed the projector as each page is decoded, without materializing a
+    // second event array or making another decoding pass for selection.
+    this.projector.ingestCanonical(this.selectCanonical(events, accepted, affected));
     if (accepted.length) {
-      this.projector.ingest(accepted.map((fact) => fact.kind === "work" ? this.projectedWork(fact) : fact));
       if (!this.rebuilding) for (const execution of affected) this.select(execution);
       if (append) this.counters.canonicalAppends++;
     }
     return accepted;
+  }
+  private *selectCanonical<T extends ActivityRef>(events: readonly T[], accepted: T[], affected: Set<Execution>) {
+    for (const ref of events) {
+      const fact = activityValue(ref);
+      // Reader facts are normalized controls. Preserve accepted conflicting
+      // payloads/late scope refinements even when an explicit ID is reused.
+      // Source confirmation below still uses the separate business identity.
+      if (!this.canonicalIDs.add(fact)) { this.counters.canonicalDuplicates++; continue; }
+      this.counters.canonicalIngested++;
+      if (!this.canonicalSessions.has(fact.sessionID)) {
+        this.canonicalSessions.add(fact.sessionID); this.counters.canonicalSessionAssignments++; this.noteKnown(fact.sessionID);
+      }
+      let viewed = fact;
+      if (fact.executionID) {
+        const key = executionKey(fact);
+        let execution = this.executions.get(key);
+        if (!execution && (this.retainedWorkExecutions.has(key) || this.pureProofs.has(key)
+          || this.retiredReceipts.get(key)?.key.instanceID === fact.instanceID)) execution = this.activate(key);
+        if (execution) {
+          execution.history?.push(activityRef(fact));
+          this.indexCanonical(fact, execution);
+          if (fact.kind === "work") viewed = this.projectedWork(fact);
+          if (!this.rebuilding) affected.add(execution);
+        } else {
+          const history = this.deferred.get(key), ref = activityRef(fact);
+          if (Array.isArray(history)) history.push(ref);
+          else this.deferred.set(key, history ? [history, ref] : ref);
+        }
+      } else {
+        this.summarizeLegacy(fact);
+        if (this.legacyStreams.has(fact.sessionID)) {
+          const stream = this.streams.get(streamKey(fact));
+          if (stream && !stream.canonical) stream.facts.set(this.counters.canonicalIngested, fact);
+        }
+      }
+      accepted.push(ref);
+      yield viewed;
+    }
   }
   hasLiveSemantic(identity: string): boolean { return this.liveSeen.has(identity); }
   addLive(fact: ActivityEvent, semantic = activitySemanticIdentity(fact)): boolean {
@@ -778,11 +871,11 @@ export class TuiActivitySelection {
     if (!this.rebuilding && this.liveSeen.has(semantic)) return false;
     if (!this.rebuilding) this.counters.liveAccepted++;
     this.liveSeen.add(semantic); this.noteKnown(fact.sessionID);
-    const stream = this.stream(fact, false);
+    const execution = fact.executionID ? this.activate(executionKey(fact)) : undefined;
+    const stream = this.stream(fact, false, execution);
     stream.lastObserved = Math.max(stream.lastObserved, fact.timestamp);
-    const execution = fact.executionID ? this.executions.get(executionKey(fact)) : undefined;
     const metadataOnly = fact.kind === "work" && positive(fact.measurementScope)
-      && (stream.retired || (!!execution?.closed && !stream.facts.size));
+      && (stream.retired || (!!execution?.closed && !stream.canonical && !stream.facts.size));
     if (stream.retired && !metadataOnly) {
       this.projector.updateStreams([{ key: stream.key, mode: "visible" }]); stream.retired = false; stream.hidden = false;
     }
@@ -790,16 +883,13 @@ export class TuiActivitySelection {
     this.overlay.set(identity, fact);
     const viewed = fact.kind === "work" ? this.projectedWork(fact) : fact;
     if (fact.kind === "work") this.workProofs.get(workKey(fact))?.receipts.set(identity, { boundary: workBoundary(fact), source: boundaryIdentity(fact) });
-    this.confirm(viewed, false);
+    if (execution) this.confirm(viewed, false, execution);
     if (!metadataOnly) this.projector.ingest([viewed]);
     if (fact.kind === "work") {
-      this.refineWork(fact);
+      this.refineWork(fact, execution!);
       if (!positive(fact.measurementScope)) this.confirmWork(workKey(fact), execution);
     }
-    if (fact.executionID) {
-      const execution = this.executions.get(executionKey(fact))!;
-      if (!this.rebuilding) this.select(execution);
-    }
+    if (execution && !this.rebuilding) this.select(execution);
     return true;
   }
   freeze(instanceID: string, boundary?: number, executionID?: string): void {
@@ -809,7 +899,7 @@ export class TuiActivitySelection {
       const events: ActivityEvent[] = [];
       for (const [identity, fact] of stream.facts) {
         const frozen = { ...fact, instanceEndedAt: boundary ?? stream.lastObserved }; events.push(frozen.kind === "work" ? this.projectedWork(frozen) : frozen); stream.facts.set(identity, frozen);
-        if (this.overlay.has(identity)) this.overlay.set(identity, frozen);
+        if (typeof identity === "string" && this.overlay.has(identity)) this.overlay.set(identity, frozen);
       }
       if (events.length) { this.counters.coldStreamRepairs++; this.counters.coldRepairFacts += events.length; updates.push({ key: stream.key, mode: "replace", events }); }
     }
@@ -841,11 +931,13 @@ export class TuiActivitySelection {
   }
   retireLegacy(sid: string, terminal: number): void {
     const updates: ActivityStreamUpdate[] = [];
-    for (const key of this.streamsBySession.get(sid) ?? []) {
+    for (const key of this.legacyStreams.get(sid) ?? []) {
       const stream = this.streams.get(key)!;
       if (stream.canonical || stream.key.executionID || stream.retired) continue;
       const keep: ActivityEvent[] = [];
-      for (const [identity, fact] of stream.facts) if (fact.timestamp <= terminal) { stream.facts.delete(identity); this.overlay.delete(identity); } else keep.push(fact);
+      for (const [identity, fact] of stream.facts) if (fact.timestamp <= terminal) {
+        stream.facts.delete(identity); if (typeof identity === "string") this.overlay.delete(identity);
+      } else keep.push(fact);
       updates.push({ key: stream.key, mode: "replace", events: keep }); this.counters.coldStreamRepairs++; this.counters.coldRepairFacts += keep.length;
       if (!keep.length) stream.retired = true;
     }
@@ -855,6 +947,7 @@ export class TuiActivitySelection {
     const metrics = { ...activityProjectionDiagnostics(this.projector) };
     for (const [key, count] of Object.entries(this.previousMetrics)) (metrics as any)[key] += count;
     return { ...metrics, ...this.counters, canonicalFacts: this.canonicalIDs.size, compactLiveIdentities: this.liveSeen.size,
+      deferredExecutions: this.deferred.size, retiredReceipts: this.retiredReceipts.size, indexedExecutions: this.executions.size, indexedWorks: this.indexedWorks,
       retainedStreams: this.streams.size, overlayFacts: this.overlay.size, workProofs: this.workProofs.size,
       pendingWorkProofs: [...this.workProofs.values()].filter((proof) => !proof.confirmed).length, readModel: tuiReadModel(this.store).diagnostics() };
   }
@@ -862,8 +955,9 @@ export class TuiActivitySelection {
     if (this.disposed) return;
     this.disposed = true; this.readToken++; this.cursor = undefined; this.retryNeeded = false;
     for (const [key, count] of Object.entries(activityProjectionDiagnostics(this.projector))) this.previousMetrics[key] = (this.previousMetrics[key] ?? 0) + count;
-    for (const map of [this.overlay, this.legacy, this.streams, this.streamsBySession, this.executions, this.knownRoots, this.rootBySID, this.workProofs, this.rawWorks, this.pureProofs]) map.clear();
-    for (const set of [this.known, this.canonicalIDs, this.liveSeen, this.canonicalSessions]) set.clear();
+    for (const map of [this.overlay, this.legacy, this.streams, this.legacyStreams, this.executions, this.deferred, this.retiredReceipts, this.knownRoots, this.rootBySID, this.workProofs, this.pureProofs]) map.clear();
+    this.indexedWorks = 0;
+    for (const set of [this.known, this.canonicalIDs, this.liveSeen, this.canonicalSessions, this.retainedWorkExecutions]) set.clear();
     this.appliedWorkScopes = new WeakMap(); this.projector = createActivityProjector();
   }
 }
