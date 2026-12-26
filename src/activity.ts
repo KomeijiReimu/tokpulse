@@ -1,4 +1,5 @@
 import { coerceScopeEvidence, collectSessionScopeEvidence, type CompactScopeEvidence, type ScopeParents, type SessionScopes } from "./scope.js";
+import { activityRef, activityValue, type ActivityRef } from "./activity-archive.js";
 
 export const ACTIVITY_VERSION = 2 as const;
 export const DEFAULT_ACTIVITY_INSTANCE_ID = "default";
@@ -124,6 +125,8 @@ export interface ActivityTimes {
 
 export interface ActivityProjector {
   ingest(events: readonly ActivityEvent[]): void;
+  /** Immutable, already normalized facts from the ledger reader. */
+  ingestCanonical(events: Iterable<ActivityEvent>): void;
   setContext(context: { sessionScopes?: SessionScopes; parentBySessionID?: ScopeParents }): void;
   updateStreams(changes: readonly ActivityStreamUpdate[]): void;
   patchContext(changes: {
@@ -359,15 +362,44 @@ export function normalizeActivityEvents(values: readonly unknown[]): ActivityEve
  * ID-less events share a fingerprint, while conflicting payloads that reuse
  * an explicit eventID remain distinct facts.
  */
+export class ActivityFactSet {
+  // Numeric buckets avoid pinning the long ID strings in compressed pages.
+  // A hit is only a candidate: compare both the full ID and the full payload.
+  private readonly byID = new Map<number, ActivityRef | Set<string>>();
+  private count = 0;
+  get size(): number { return this.count; }
+  clear(): void { this.byID.clear(); this.count = 0; }
+  add(event: ActivityEvent): boolean {
+    const id = event.eventID;
+    let bucket = 0;
+    for (let i = 0; i < id.length; i++) bucket = Math.imul(bucket, 31) + id.charCodeAt(i) | 0;
+    const prior = this.byID.get(bucket);
+    if (!prior) this.byID.set(bucket, activityRef(event));
+    else {
+      if (prior === event || prior === activityRef(event)) return false;
+      const key = JSON.stringify([id, activityEventSemanticCanonical(event)]);
+      if (prior instanceof Set) {
+        if (prior.has(key)) return false;
+        prior.add(key);
+      } else {
+        const original = activityValue(prior);
+        const first = JSON.stringify([original.eventID, activityEventSemanticCanonical(original)]);
+        if (key === first) return false;
+        this.byID.set(bucket, new Set([first, key]));
+      }
+    }
+    this.count++;
+    return true;
+  }
+}
+
 export function dedupeActivityEvents(values: readonly unknown[]): ActivityEvent[] {
-  const byDedupeKey = new Map<string, ActivityEvent>();
+  const seen = new ActivityFactSet(), events: ActivityEvent[] = [];
   for (const value of values) {
     const event = normalizeActivityEvent(value);
-    if (!event) continue;
-    const dedupeKey = activityEventDedupeKey(event);
-    if (!byDedupeKey.has(dedupeKey)) byDedupeKey.set(dedupeKey, event);
+    if (event && seen.add(event)) events.push(event);
   }
-  return [...byDedupeKey.values()];
+  return events;
 }
 
 export function compareActivityEvents(left: ActivityEvent, right: ActivityEvent): number {
@@ -414,10 +446,6 @@ function activityEventSemanticCanonical(event: Omit<ActivityEvent, "eventID">): 
     event.kind === "work" ? [(event as WorkActivityEvent).workID, (event as WorkActivityEvent).source, (event as WorkActivityEvent).phase, (event as WorkActivityEvent).stepID ?? null, (event as WorkActivityEvent).measurementScope] : null,
     event.kind === "execution-scope" ? ["pure-maintenance", "complete"] : null,
   ]);
-}
-
-function activityEventDedupeKey(event: ActivityEvent): string {
-  return JSON.stringify([event.eventID, activityEventSemanticCanonical(event)]);
 }
 
 /** Merges overlapping or adjacent half-open intervals. */
@@ -492,7 +520,16 @@ function cachedSessionEligible(id: string, scopes: SessionScopes, parents: Reado
 
 /** One shared eligibility decision for lifecycle, trees and interval metrics. */
 export function filterActivityEvents(values: readonly unknown[], scopes: SessionScopes = {}, parents?: ScopeParents): ActivityEvent[] {
-  const events = sortActivityEvents(values);
+  return filterOrderedActivity(sortActivityEvents(values), scopes, parents);
+}
+
+/** Ledger readers already own normalized records. Preserve first receipt before sorting. */
+export function filterNormalizedActivityEvents(events: readonly ActivityEvent[], scopes?: SessionScopes, parents?: ScopeParents): ActivityEvent[] {
+  const seen = new ActivityFactSet();
+  return filterOrderedActivity(events.filter((event) => seen.add(event)).sort(compareActivityEvents), scopes, parents);
+}
+
+function filterOrderedActivity(events: ActivityEvent[], scopes: SessionScopes = {}, parents?: ScopeParents): ActivityEvent[] {
   scopes = collectSessionScopeEvidence(events, scopes);
   const links = activityParents(events, scopes, parents);
   const eligible = new Map<string, boolean>();
@@ -743,7 +780,8 @@ interface WorkSpan {
 }
 
 function workSpanKey(fact: WorkActivityEvent, source = fact.source, workID = fact.workID): string {
-  return JSON.stringify([fact.sessionID, fact.instanceID, fact.executionID, source, source === "tool" ? fact.stepID ?? null : null, workID]);
+  // Each work index belongs to exactly one (session, instance, execution).
+  return source === "step" ? `s:${workID}` : `t:${JSON.stringify([fact.stepID ?? null, workID])}`;
 }
 
 function collectWorkSpans(facts: readonly ActivityEvent[], visit?: () => void, visitSpan?: () => void): Map<string, WorkSpan> {
@@ -1092,15 +1130,14 @@ function mergeProjectionIntervals(intervals: readonly ActivityInterval[], diagno
 }
 
 interface ProjectionStream {
-  sessionID: string; instanceID: string; facts: ActivityEvent[]; last?: ActivityEvent;
+  sessionID: string; instanceID: string; facts: ActivityRef[]; last?: ActivityEvent;
   closed: CoverageIndex; busy: CoverageIndex; activeStart?: number; activeObserved?: number; maxLifecycle: number;
   end?: number; observed?: number; dirty: boolean;
-  work: WorkSpanIndex; live?: { prefix: CoverageIndex; start: number; anchor: number };
+  work?: WorkSpanIndex; live?: { prefix: CoverageIndex; start: number; anchor: number };
   superseded?: boolean;
   startFact?: ActivityEvent;
   terminal?: boolean;
   hasCertificate?: boolean; pure?: boolean; pureRange?: ActivityInterval;
-  identities: Set<string>;
   hidden: boolean;
   retired: boolean;
 }
@@ -1160,8 +1197,7 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
   const nodes = new Map<string, ProjectionNode>();
   const streams = new Map<string, ProjectionStream>();
   const latestExecutions = new Map<string, ProjectionStream>();
-  const identities = new Set<string>();
-  const identitySets = new Map<string, Set<string>>();
+  const identitySets = new Map<string, ActivityFactSet>();
   const selections = new Map<string, { hidden: boolean; retired: boolean }>();
   const fullKey = (key: ActivityStreamKey): string => JSON.stringify([key.sessionID, key.instanceID, key.executionID ?? null]);
   const scopes: Record<string, CompactScopeEvidence> = Object.create(null);
@@ -1322,14 +1358,27 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
     }, range);
     return result;
   };
+  // Finished disk streams need coverage, not an incremental tree for every
+  // past tool and step. Build it only if this execution actually changes.
+  const workIndex = (stream: ProjectionStream): WorkSpanIndex => {
+    if (stream.work) return stream.work;
+    const index = new WorkSpanIndex(coverage, diagnostics);
+    for (const ref of stream.facts) {
+      const event = activityValue(ref);
+      diagnostics.factVisits++;
+      if (event.kind === "work") index.update(event);
+    }
+    return stream.work = index;
+  };
   const ensureLive = (stream: ProjectionStream): NonNullable<ProjectionStream["live"]> => {
-    const anchor = Math.max(stream.activeStart!, stream.work.maxEnd, stream.maxLifecycle);
+    const work = workIndex(stream);
+    const anchor = Math.max(stream.activeStart!, work.maxEnd, stream.maxLifecycle);
     if (!stream.live) {
       const start = stream.activeStart!, prefix = coverage();
-      for (const interval of stream.work.eligible({ start, end: anchor })) { diagnostics.intervalVisits++; prefix.add(interval); }
+      for (const interval of work.eligible({ start, end: anchor })) { diagnostics.intervalVisits++; prefix.add(interval); }
       stream.live = { start, anchor, prefix };
     } else if (anchor > stream.live.anchor) {
-      for (const interval of stream.work.eligible({ start: stream.live.anchor, end: anchor })) { diagnostics.intervalVisits++; stream.live.prefix.add(interval); }
+      for (const interval of work.eligible({ start: stream.live.anchor, end: anchor })) { diagnostics.intervalVisits++; stream.live.prefix.add(interval); }
       stream.live.anchor = anchor;
     }
     return stream.live;
@@ -1380,10 +1429,11 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
     streamViews(stream, (view) => refreshView(stream, view, delta));
   };
   const appendWork = (stream: ProjectionStream, event: WorkActivityEvent): void => {
-    const live = stream.activeStart === undefined ? undefined : ensureLive(stream), changed = stream.work.update(event);
-    const pure = stream.work.pure(stream.pureRange, firstBoundary(stream.end, stream.observed));
+    const work = workIndex(stream);
+    const live = stream.activeStart === undefined ? undefined : ensureLive(stream), changed = work.update(event);
+    const pure = work.pure(stream.pureRange, firstBoundary(stream.end, stream.observed));
     if (pure !== !!stream.pure) { stream.dirty = true; repair(stream); return; }
-    const anchor = live ? Math.max(live.anchor, stream.work.maxEnd) : undefined;
+    const anchor = live ? Math.max(live.anchor, work.maxEnd) : undefined;
     if (live && anchor! > live.anchor) { changed.push({ start: live.anchor, end: anchor! }); diagnostics.intervalMaterializations++; }
     if (changed.length === 0) return;
     if (live) live.anchor = anchor!;
@@ -1394,7 +1444,7 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
         stream.closed.forEachCovered((item) => { diagnostics.intervalVisits++; previous.push(item); diagnostics.intervalMaterializations++; }, interval);
         stream.busy.forEachCovered((busy) => {
           diagnostics.intervalVisits++;
-          for (const item of stream.work.eligible(busy)) { next.push(item); diagnostics.intervalMaterializations++; }
+          for (const item of work.eligible(busy)) { next.push(item); diagnostics.intervalMaterializations++; }
         }, interval);
         if (previous.length || next.length) {
           const removed = subtractIntervalsMeasured(previous, next, diagnostics), added = subtractIntervalsMeasured(next, previous, diagnostics);
@@ -1405,7 +1455,7 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
       if (live) {
         const range = { start: Math.max(live.start, interval.start), end: Math.min(anchor!, interval.end) };
         if (range.end <= range.start) continue;
-        const previous = prefixIntervals(stream, range), next = stream.work.eligible(range);
+        const previous = prefixIntervals(stream, range), next = work.eligible(range);
         for (const item of previous) { diagnostics.intervalVisits++; live.prefix.remove(item); before.push(item); diagnostics.intervalMaterializations++; }
         for (const item of next) { diagnostics.intervalVisits++; live.prefix.add(item); after.push(item); diagnostics.intervalMaterializations++; }
       }
@@ -1426,14 +1476,17 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
     };
     if (changed) mutateMetadata(id, apply); else apply();
   };
-  const repair = (stream: ProjectionStream): void => {
+  const repair = (stream: ProjectionStream, cold = false, orderedUserRun?: LifecycleActivityEvent[]): void => {
     if (!stream.dirty) return;
     detachLive(stream);
     diagnostics.coldFactVisits += stream.facts.length;
     diagnostics.factVisits += stream.facts.length;
-    diagnostics.factMaterializations += stream.facts.length;
-    const facts = [...stream.facts].sort((a, b) => { diagnostics.factSortComparisons++; return compareStreamFacts(a, b); });
-    const lifecycle = facts.filter((event): event is LifecycleActivityEvent => { diagnostics.factVisits++; if (isLifecycleEvent(event)) { diagnostics.factMaterializations++; return true; } return false; });
+    // In a chronological stream without exclusions, work only ever restores
+    // subsets of busy time. Its boundaries cannot change the closed union.
+    // Keep their archive slots for corrections, not another copy of every step.
+    const facts = orderedUserRun ?? stream.facts.map(activityValue).sort((a, b) => { diagnostics.factSortComparisons++; return compareStreamFacts(a, b); });
+    diagnostics.factMaterializations += facts.length;
+    const lifecycle = orderedUserRun ?? facts.filter((event): event is LifecycleActivityEvent => { diagnostics.factVisits++; if (isLifecycleEvent(event)) { diagnostics.factMaterializations++; return true; } return false; });
     let start: number | undefined, activeObserved: number | undefined;
     let terminal = false;
     const base: ActivityInterval[] = [];
@@ -1470,9 +1523,10 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
     const first = lifecycle[0], last = lifecycle[lifecycle.length - 1];
     stream.pureRange = stream.hasCertificate && first?.state === "busy" && lifecycle.length > 1 && !isActiveState(last.state)
       && last.timestamp >= first.timestamp ? { start: first.timestamp, end: last.timestamp } : undefined;
-    stream.work = new WorkSpanIndex(coverage, diagnostics);
-    for (const event of facts) { diagnostics.factVisits++; if (event.kind === "work") stream.work.update(event); }
-    stream.live = undefined; stream.last = facts[facts.length - 1]; stream.dirty = false;
+    stream.work = undefined;
+    if (!cold || start !== undefined) workIndex(stream);
+    if (!orderedUserRun) stream.last = facts[facts.length - 1];
+    stream.live = undefined; stream.dirty = false;
     syncActive(stream);
     refreshLive(stream);
   };
@@ -1527,21 +1581,23 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
     for (const interval of mergeProjectionIntervals(live, diagnostics)) milliseconds += interval.end - interval.start - projected.overlap(interval);
     return { milliseconds, active: snapshot.tails.size > 0 };
   };
-  const projector: ActivityProjector = {
-    ingest(events) {
+  const ingest = (events: Iterable<ActivityEvent>, canonical: boolean): void => {
+      const cold = canonical ? new Map<ProjectionStream, LifecycleActivityEvent[] | undefined>() : undefined;
       for (const raw of events) {
-        const event = normalizeActivityEvent(raw);
+        const event = canonical ? raw : normalizeActivityEvent(raw);
         if (!event) continue;
         diagnostics.factMaterializations++;
         const key = fullKey(event);
         if (selections.get(key)?.retired) continue;
-        const identity = activityEventDedupeKey(event);
         diagnostics.identityVisits++;
-        if (identities.has(identity)) continue;
-        identities.add(identity); diagnostics.ingested++; diagnostics.factVisits++;
-        let owned = identitySets.get(key);
-        if (!owned) { owned = new Set(); identitySets.set(key, owned); }
-        owned.add(identity);
+        // The TUI selector has already deduplicated canonical ancestry, even
+        // across files. Parent-only records never need a span index.
+        if (!canonical || event.kind !== "parent") {
+          let owned = identitySets.get(key);
+          if (!owned) { owned = new ActivityFactSet(); identitySets.set(key, owned); }
+          if (!owned.add(event)) continue;
+        }
+        diagnostics.ingested++; diagnostics.factVisits++;
         maximumTimestamp = Math.max(maximumTimestamp, event.timestamp);
         const item = node(event.sessionID);
         const parentFact = event.kind === "parent" || event.parentSessionID !== undefined;
@@ -1560,9 +1616,10 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
         let stream = streams.get(key);
         if (!stream) {
           const selection = selections.get(key);
-          stream = { sessionID: event.sessionID, instanceID: event.instanceID, facts: [], closed: coverage(), busy: coverage(), maxLifecycle: -Infinity, dirty: false, work: new WorkSpanIndex(coverage, diagnostics),
-            identities: owned, hidden: selection?.hidden ?? false, retired: false };
+          stream = { sessionID: event.sessionID, instanceID: event.instanceID, facts: [], closed: coverage(), busy: coverage(), maxLifecycle: -Infinity, dirty: false,
+            hidden: selection?.hidden ?? false, retired: false };
           streams.set(key, stream); item.streams.add(stream);
+          cold?.set(stream, []);
         }
         if (event.kind === "lifecycle" && isActiveState(event.state) && !stream.startFact) {
           stream.startFact = event;
@@ -1579,11 +1636,28 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
             latestExecutions.set(epochKey, stream);
           } else stream.superseded = true;
         }
-        stream.facts.push(event);
         diagnostics.factMaterializations++;
         stream.hasCertificate ||= event.kind === "execution-scope";
+        if (cold?.has(stream)) {
+          const ordered = cold.get(stream);
+          if (ordered) {
+            if (stream.hasCertificate || (stream.last && compareStreamFacts(stream.last, event) > 0)
+              || (event.kind === "work" && (event.measurementScope.sourceScope === "magic-message" || event.measurementScope.sourceScope === "magic-session"))) {
+              cold.set(stream, undefined);
+            } else {
+              if (event.kind === "lifecycle") ordered.push(event);
+              stream.last = event;
+            }
+          }
+          stream.facts.push(activityRef(event)); stream.dirty = true;
+          continue;
+        }
+        // A late correction needs the original spans before inspecting the
+        // new boundary. Never fold that boundary into its own prior state.
+        const work = workIndex(stream);
+        stream.facts.push(activityRef(event));
         const ordered = !stream.last || compareStreamFacts(stream.last, event) <= 0;
-        const inspected = event.kind === "work" ? stream.work.inspect(event, stream.activeStart) : undefined;
+        const inspected = event.kind === "work" ? work.inspect(event, stream.activeStart) : undefined;
         const refinement = inspected?.refinement;
         const lateWork = event.kind === "work" && !refinement && (stream.activeStart === undefined || event.timestamp < stream.activeStart || inspected?.earlier);
         if ((!refinement && (!ordered || lateWork || stream.superseded)) || event.kind === "execution-scope" || stream.dirty
@@ -1599,7 +1673,7 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
           else if (stream.activeStart !== undefined) {
             detachLive(stream);
             if (event.timestamp > stream.activeStart) stream.busy.add({ start: stream.activeStart, end: event.timestamp });
-            const additions = stream.work.eligible({ start: stream.activeStart, end: event.timestamp });
+            const additions = work.eligible({ start: stream.activeStart, end: event.timestamp });
             for (const interval of additions) {
               stream.closed.add(interval);
               applyClosed(stream, interval, true);
@@ -1609,11 +1683,16 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
           stream.terminal ||= event.executionID !== undefined && isTerminalState(event.state);
           refreshLive(stream);
         }
+        if (canonical && event.kind === "lifecycle" && stream.terminal && stream.activeStart === undefined) stream.work = undefined;
         // A late arrival must not rewind the sorted watermark restored by repair.
         if (!stream.last || compareStreamFacts(stream.last, event) <= 0) stream.last = event;
         syncActive(stream);
       }
-    },
+      if (cold) for (const [stream, ordered] of cold) repair(stream, true, ordered);
+  };
+  const projector: ActivityProjector = {
+    ingest(events) { ingest(events, false); },
+    ingestCanonical(events) { ingest(events, true); },
     setContext(next) {
       const parents = next.parentBySessionID instanceof Map ? new Map(next.parentBySessionID) : new Map(Object.entries(next.parentBySessionID ?? {}));
       // Legacy full snapshots treat a present undefined parent as an explicit
@@ -1665,13 +1744,11 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
           if (stream) {
             stream.closed.forEachCovered((interval) => applyClosed(stream, interval, false));
             stream.hidden = true; stream.retired = true; stream.activeStart = undefined; syncActive(stream);
-            stream.facts = []; stream.work = new WorkSpanIndex(coverage, diagnostics); stream.closed = coverage(); stream.busy = coverage(); stream.live = undefined;
+            stream.facts = []; stream.work = undefined; stream.closed = coverage(); stream.busy = coverage(); stream.live = undefined;
             stream.activeObserved = undefined; stream.hasCertificate = false; stream.pure = false; stream.pureRange = undefined;
             stream.last = undefined; stream.maxLifecycle = -Infinity; stream.end = undefined; stream.observed = undefined; stream.terminal = false; stream.dirty = false;
           }
-          const owned = identitySets.get(change.encoded);
-          if (owned) for (const identity of owned) { diagnostics.identityVisits++; identities.delete(identity); }
-          owned?.clear();
+          identitySets.delete(change.encoded);
           const retired = change.events!.length === 0;
           const selection = { hidden: retired || previous.hidden, retired }; selections.set(change.encoded, selection);
           if (stream) { stream.hidden = selection.hidden; stream.retired = retired; }
@@ -1698,12 +1775,13 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
         const facts = selected.flatMap((item) => [...historicalStreams(item)].filter((stream) => !stream.hidden && !stream.retired).flatMap((stream) => {
           diagnostics.factVisits += stream.facts.length;
           diagnostics.factMaterializations += stream.facts.length * 2;
-          if (!stream.superseded || stream.terminal) return stream.facts;
+          if (!stream.superseded || stream.terminal) return stream.facts.map(activityValue);
           // A selected-facts cold read must retain the compact observation
           // boundary after the newer stream has been hidden/retired. Otherwise
           // independent replay would mistake the old epoch stream for current.
           let bounded = false;
-          return stream.facts.map((event) => {
+          return stream.facts.map((ref) => {
+            const event = activityValue(ref);
             diagnostics.factVisits++;
             diagnostics.factMaterializations++;
             if (bounded || event.kind !== "lifecycle") return event;
@@ -1757,6 +1835,12 @@ export function createActivityProjector(initial: readonly ActivityEvent[] = []):
   projectionDiagnostics.set(projector, diagnostics);
   projector.ingest(initial);
   return projector;
+}
+
+/** A single nonempty, globally eligible (session, instance, execution) stream. */
+export function recoveryTimeline(lifecycle: LifecycleActivityEvent[]): ActivityInstanceTimeline {
+  const { sessionID, instanceID } = lifecycle[0];
+  return calculateInstanceIntervals(lifecycle, sessionID, instanceID, {});
 }
 
 function calculateInstanceIntervals(
@@ -1836,15 +1920,15 @@ function resolveInstanceBoundary(
   const observedBoundary = resolveBoundarySpec(options.lastObservedAt, instanceID, sessionID);
   if (observedBoundary !== undefined) candidates.push(observedBoundary);
 
-  const eventInstanceEnds = events
-    .map((event) => { if (diagnostics) diagnostics.factVisits++; return event.instanceEndedAt; })
-    .filter((value): value is number => value !== undefined && Number.isFinite(value));
-  if (eventInstanceEnds.length > 0) candidates.push(Math.min(...eventInstanceEnds));
-
-  const eventObservations = events
-    .map((event) => { if (diagnostics) diagnostics.factVisits++; return event.lastObservedAt; })
-    .filter((value): value is number => value !== undefined && Number.isFinite(value));
-  if (eventObservations.length > 0) candidates.push(Math.max(...eventObservations));
+  let end = Infinity, observed = -Infinity, latest = -Infinity;
+  for (const event of events) {
+    if (diagnostics) diagnostics.factVisits++;
+    if (event.instanceEndedAt !== undefined) end = Math.min(end, event.instanceEndedAt);
+    if (event.lastObservedAt !== undefined) observed = Math.max(observed, event.lastObservedAt);
+    latest = Math.max(latest, event.timestamp);
+  }
+  if (end !== Infinity) candidates.push(end);
+  if (observed !== -Infinity) candidates.push(observed);
 
   // An untrusted/open instance cannot extend to the reader's clock. Its own
   // lifecycle facts still prove the interval up to their latest timestamp
@@ -1852,7 +1936,7 @@ function resolveInstanceBoundary(
   // Explicit process/observation boundaries remain authoritative, including
   // when they conservatively truncate later or out-of-order facts.
   return candidates.length === 0
-    ? !fallback || events.length === 0 ? undefined : Math.max(...events.map((event) => { if (diagnostics) diagnostics.factVisits++; return event.timestamp; }))
+    ? !fallback || events.length === 0 ? undefined : latest
     : Math.min(...candidates);
 }
 

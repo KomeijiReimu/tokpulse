@@ -36,6 +36,32 @@ test("late maintenance strengthening accumulates and weak or duplicate evidence 
   assert.equal(projector.totals("s").directMilliseconds, 50);
 });
 
+test("canonical cold batches project closed work once and hydrate only the corrected execution", () => {
+  const events: ActivityEvent[] = [];
+  for (let i = 0; i < 100; i++) {
+    const start = i * 100;
+    for (const event of [life("busy", start, 0), work("step", "start", start + 10, 1),
+      work("step", "end", start + 60, 2), life("completed", start + 80, 3)]) {
+      events.push({ ...event, executionID: `e${i}`, seq: i * 4 + event.seq! });
+    }
+  }
+  const projector = createActivityProjector();
+  projector.ingestCanonical(events);
+  assert.equal(projector.totals("s").directMilliseconds, 8000);
+  const before = activityProjectionDiagnostics(projector);
+  assert.equal(before.coldFactVisits, events.length);
+  assert.equal(before.workFactVisits, 200, "ordered user streams only need lifecycle boundaries on cold projection");
+  const correction = { ...work("step", "end", 60, 4, true), executionID: "e0", eventID: events[2].eventID };
+  projector.ingestCanonical([events[2], correction, correction]);
+  assert.equal(projector.totals("s").directMilliseconds, 7950);
+  const after = activityProjectionDiagnostics(projector);
+  assert.equal(after.ingested, events.length + 1);
+  assert.equal(after.workFactVisits - before.workFactVisits, 3);
+  assert.equal(after.coldFactVisits, before.coldFactVisits);
+  projector.updateStreams([{ key: { ...key, executionID: "e0" }, mode: "replace", events: events.slice(0, 4) }]);
+  assert.equal(projector.totals("s").directMilliseconds, 8000);
+});
+
 test("live clock rollback preserves proven prefixes without importing other session or epoch clocks", () => {
   const projector = createActivityProjector([
     life("busy", 100000, 0, { instanceID: "old", executionID: "old" }), life("completed", 100100, 1, { instanceID: "old", executionID: "old" }),

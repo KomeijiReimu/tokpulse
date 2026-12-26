@@ -66,18 +66,20 @@ export async function openLedgerFile(path: string, flags: number, mode = 0o600):
   } catch (error) { await file.close(); throw error; }
 }
 
-export async function readLedgerText(path: string): Promise<string> {
+export async function openLedgerReader(path: string): Promise<FileHandle> {
   const maxAttempts = 3;
   for (let attempt = 1; ; attempt++) {
-    let file: FileHandle;
-    try { file = await openLedgerFile(path, constants.O_RDONLY); }
+    try { return await openLedgerFile(path, constants.O_RDONLY); }
     catch (error) {
       if (!(error instanceof LedgerIdentityChangedError) || attempt === maxAttempts) throw error;
-      continue;
     }
-    try { return await file.readFile("utf8"); }
-    finally { await file.close(); }
   }
+}
+
+export async function readLedgerText(path: string): Promise<string> {
+  const file = await openLedgerReader(path);
+  try { return await file.readFile("utf8"); }
+  finally { await file.close(); }
 }
 
 /** Process-crash atomic replacement, not a claim of power-loss durability. */

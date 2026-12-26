@@ -74,6 +74,52 @@ test("activity JSONL round-trips and tolerates bad or truncated lines", () => {
   assert.equal(parsed[0]?.eventID, first.eventID);
 });
 
+test("repeated stream IDs preserve independent facts and scopes across ID pool turnover", () => {
+  const sessionID = "session-🙂-repeated", parentSessionID = "parent-🙂-repeated";
+  const stream = { sessionID, instanceID: "instance-repeated", executionID: "execution-repeated" };
+  const scope = classifyMessageMetadata({ agent: "historian-editor" });
+  const work = { ...stream, kind: "work", timestamp: 1, source: "tool", phase: "start", workID: "tool-work",
+    stepID: "step-repeated", measurementScope: scope, scope, eventID: "work-start", sourceEventID: "source-start" };
+  const parent = { ...stream, kind: "parent", parentSessionID, timestamp: 0, eventID: "link" };
+  const lines = [parent, work, ...Array.from({ length: 4100 }, (_, i) => ({
+    ...parent, sessionID: `distinct-session-${i}`, eventID: `link-${i}`,
+  })), parent, work, { ...work, phase: "end", eventID: "work-end", sourceEventID: "source-end" }];
+  const events = parseActivityJsonl(lines.map((line) => JSON.stringify(line)).join("\n"), { dedupe: false });
+  assert.equal(events.length, lines.length);
+  assert.deepEqual(events[0], events.at(-3));
+  const first = events[1], repeat = events.at(-2), end = events.at(-1);
+  assert.ok(first.kind === "work" && repeat?.kind === "work" && end?.kind === "work");
+  assert.deepEqual(first, repeat);
+  assert.notEqual(first, repeat);
+  assert.notEqual(first.scope, repeat.scope);
+  assert.notEqual(first.measurementScope, repeat.measurementScope);
+  assert.deepEqual([end.eventID, end.sourceEventID, end.stepID], ["work-end", "source-end", work.stepID]);
+  first.sessionID = "updated";
+  assert.equal(repeat.sessionID, sessionID);
+});
+
+test("scoped reads preserve receipt order, conflicting IDs and optional repeated facts", async (context) => {
+  const directory = await testDirectory("oc-tps-runs-dedupe-");
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const ledger = new ActivityLedger(join(directory, "runs.jsonl"));
+  const first = lifecycle("collision", 10, "root", 2);
+  const other = lifecycle("collision", 0, "root", 1);
+  const child = lifecycle("child", 2, "child", 1);
+  const message = { ...first, scope: classifyMessageMetadata({ agent: "historian-editor" }) };
+  const content = [first, child, message, other, { ...first, observedAt: 10 }].map((event) => JSON.stringify(event)).join("\n");
+  await writeFile(ledger.path, content);
+  const scope = {
+    sessionScopes: { ignored: classifySessionMetadata({ id: "ignored", agent: "dreamer" }) },
+    parentBySessionID: { child: "ignored" },
+  };
+  for (const dedupe of [true, false]) {
+    const options = { ...scope, dedupe };
+    const events = await ledger.read(options);
+    assert.deepEqual(events, parseActivityJsonl(content, options));
+    assert.deepEqual(events.map((event) => event.timestamp), dedupe ? [10, 0] : [10, 0, 10]);
+  }
+});
+
 test("append order is serialized and runs are independent of history maxRecords", async (context) => {
   const directory = await testDirectory("oc-tps-runs-");
   context.after(() => rm(directory, { recursive: true, force: true }));

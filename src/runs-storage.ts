@@ -1,4 +1,4 @@
-import { appendLedgerText, inspectLedgerFile, openLedgerFile, readLedgerText, replaceLedgerText } from "./persistence-files.js";
+import { appendLedgerText, inspectLedgerFile, openLedgerFile, openLedgerReader, replaceLedgerText } from "./persistence-files.js";
 import { constants, type BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import type { WriterLease } from "./persistence.js";
@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   ActivityEvent,
   ActivityEventInput,
+  ActivityFactSet,
   ActivityReplay,
   ActivityReplayInput,
   LifecycleActivityEvent,
@@ -14,11 +15,11 @@ import {
   ParentActivityEventInput,
   dedupeActivityEvents,
   normalizeActivityEvent,
-  normalizeActivityEvents,
   replayActivity,
-  filterActivityEvents,
+  filterNormalizedActivityEvents,
 } from "./activity.js";
 import type { ScopeParents, SessionScopes } from "./scope.js";
+import { ActivityArchive } from "./activity-archive.js";
 
 export const DEFAULT_RUNS_FILENAME = "runs.jsonl";
 
@@ -43,10 +44,13 @@ export interface ActivityReadCursor { readonly [activityReadCursorBrand]: true; 
 export interface ActivityReadDelta {
   mode: "reset" | "append" | "unchanged";
   events: readonly ActivityEvent[];
+  /** TUI cold reads can return a staged archive instead of expanded events. */
+  archive?: ActivityArchive;
   cursor: ActivityReadCursor | undefined;
 }
 
 const ACTIVITY_GUARD_BYTES = 4096;
+const ACTIVITY_CHUNK_BYTES = 256 * 1024;
 interface ActivityCheckpoint {
   readonly path: string;
   readonly stat: BigIntStats;
@@ -77,7 +81,7 @@ class ActivityCursor implements ActivityReadCursor {
  * Cross-batch stable-ID deduplication belongs to the consumer (notably legacy
  * valid EOF can be emitted again when its terminating newline later arrives).
  */
-export async function readActivityDelta(path: string, cursor?: ActivityReadCursor): Promise<ActivityReadDelta> {
+export async function readActivityDelta(path: string, cursor?: ActivityReadCursor, packReset = false): Promise<ActivityReadDelta> {
   let file: FileHandle;
   try { file = await openLedgerFile(path, constants.O_RDONLY); }
   catch (error) {
@@ -86,8 +90,7 @@ export async function readActivityDelta(path: string, cursor?: ActivityReadCurso
   }
   try {
     const stat = await file.stat({ bigint: true });
-    const size = Number(stat.size);
-    if (!Number.isSafeInteger(size) || size < 0) throw new Error("Activity ledger size exceeds safe offsets");
+    const size = activitySize(stat);
     const key = resolve(path);
     const previous = ActivityCursor.checkpoint(cursor);
     const sameFile = previous !== undefined && previous.path === key
@@ -106,24 +109,10 @@ export async function readActivityDelta(path: string, cursor?: ActivityReadCurso
       const tail = await readActivityRange(file, previous.size - previous.tail.length, previous.tail.length);
       append = head.equals(previous.head) && tail.equals(previous.tail);
     }
-    const start = append && previous ? previous.lineStart : 0;
-    const data = await readActivityRange(file, start, size - start);
-    const lineStart = start + data.lastIndexOf(10) + 1;
-    let head: Buffer, tail: Buffer;
-    if (append && previous) {
-      const added = data.subarray(previous.size - start);
-      head = Buffer.concat([previous.head, added.subarray(0, ACTIVITY_GUARD_BYTES - previous.head.length)]);
-      const tailWindow = Buffer.concat([previous.tail, added.subarray(-ACTIVITY_GUARD_BYTES)]);
-      tail = Buffer.from(tailWindow.subarray(-ACTIVITY_GUARD_BYTES));
-    } else {
-      // Copy bounded guards, rather than keeping a slice that retains the
-      // entire cold-read buffer through the cursor's lifetime.
-      head = Buffer.from(data.subarray(0, ACTIVITY_GUARD_BYTES));
-      tail = Buffer.from(data.subarray(-ACTIVITY_GUARD_BYTES));
-    }
+    const archive = packReset && !append ? new ActivityArchive() : undefined;
+    const { events, lineStart, head, tail } = await scanActivity(file, size, {}, append ? previous : undefined, archive);
     await assertActivitySnapshot(file, path, stat, { head, tail });
-    const events = parseActivityJsonl(`${start === 0 ? "" : "\n"}${data.toString("utf8")}`);
-    return { mode: append ? "append" : "reset", events,
+    return { mode: append ? "append" : "reset", events, archive,
       cursor: new ActivityCursor({ path: key, stat, size, lineStart, head, tail }) };
   } finally { await file.close(); }
 }
@@ -131,6 +120,11 @@ export async function readActivityDelta(path: string, cursor?: ActivityReadCurso
 function sameActivitySnapshot(left: BigIntStats, right: BigIntStats): boolean {
   return left.dev === right.dev && left.ino === right.ino && left.size === right.size
     && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+}
+function activitySize(stat: BigIntStats): number {
+  const size = Number(stat.size);
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error("Activity ledger size exceeds safe offsets");
+  return size;
 }
 async function assertActivitySnapshot(
   file: FileHandle, path: string, snapshot: BigIntStats,
@@ -158,15 +152,52 @@ async function assertActivitySnapshot(
   if (!named || BigInt(named.dev) !== after.dev || BigInt(named.ino) !== after.ino
     || BigInt(named.size) < snapshot.size) throw changed();
 }
-async function readActivityRange(file: FileHandle, position: number, length: number): Promise<Buffer> {
-  const buffer = Buffer.allocUnsafe(length);
+async function readActivityRange(file: FileHandle, position: number, length: number, buffer = Buffer.allocUnsafe(length)): Promise<Buffer> {
   let offset = 0;
   while (offset < length) {
     const { bytesRead } = await file.read(buffer, offset, length - offset, position + offset);
     if (bytesRead === 0) throw new Error("Activity ledger truncated during read");
     offset += bytesRead;
   }
-  return buffer;
+  return length === buffer.length ? buffer : buffer.subarray(0, length);
+}
+
+async function scanActivity(file: FileHandle, size: number, options: ActivityReadOptions, previous?: ActivityCheckpoint, archive?: ActivityArchive) {
+  let lineStart = previous?.lineStart ?? 0;
+  const parser = activityParser(options, lineStart === 0, archive);
+  const chunk = Buffer.allocUnsafe(Math.min(ACTIVITY_CHUNK_BYTES, size - lineStart));
+  const carry: Buffer[] = [];
+  // Copy only the two windows of the captured prefix, never retaining a chunk in the cursor.
+  const head = Buffer.allocUnsafe(Math.min(size, ACTIVITY_GUARD_BYTES));
+  const tail = Buffer.allocUnsafe(head.length);
+  const tailStart = size - tail.length;
+  if (previous) {
+    previous.head.copy(head);
+    if (previous.size > tailStart) previous.tail.copy(tail, 0, previous.tail.length - (previous.size - tailStart));
+  }
+  for (let position = lineStart; position < size; ) {
+    const data = await readActivityRange(file, position, Math.min(chunk.length, size - position), chunk);
+    const added = Math.max(position, previous?.size ?? 0);
+    if (added < head.length && added < position + data.length) data.copy(head, added, added - position);
+    const overlap = Math.max(added, tailStart);
+    if (overlap < position + data.length) data.copy(tail, overlap - tailStart, overlap - position);
+    // Decode only complete lines so a multibyte code point may span any read boundary.
+    const end = data.lastIndexOf(10) + 1;
+    if (end) {
+      const split = carry.length ? data.indexOf(10) + 1 : 0;
+      if (split) {
+        carry.push(data.subarray(0, split));
+        parser.add(Buffer.concat(carry).toString("utf8"));
+        carry.length = 0;
+      }
+      if (split < end) parser.add(data.toString("utf8", split, end));
+      lineStart = position + end;
+    }
+    if (end < data.length) carry.push(Buffer.from(data.subarray(end)));
+    position += data.length;
+  }
+  if (carry.length) parser.add(Buffer.concat(carry).toString("utf8"));
+  return { events: parser.finish(), lineStart, head, tail };
 }
 
 export interface ActivityLedgerAPI {
@@ -232,21 +263,55 @@ export function parseActivityJsonl(
   content: string,
   options: ActivityReadOptions = {},
 ): ActivityEvent[] {
-  const parsed: unknown[] = [];
-  for (const [index, rawLine] of content.split(/\r?\n/).entries()) {
-    const line = index === 0 ? rawLine.replace(/^\uFEFF/, "") : rawLine;
-    if (!line.trim()) continue;
-    try {
-      parsed.push(JSON.parse(line));
-    } catch {
-      // A partial final line or a corrupt line must not hide valid facts.
+  const parser = activityParser(options, true);
+  parser.add(content);
+  return parser.finish();
+}
+
+function activityParser(options: ActivityReadOptions, initial: boolean, archive?: ActivityArchive) {
+  const events: ActivityEvent[] = [];
+  // The TUI deduplicates across all files before projection. Never construct
+  // a second full in-memory index while staging its private snapshot.
+  const seen = archive || options.dedupe === false ? undefined : new ActivityFactSet();
+  // Share repeated stream IDs only within this read, never event IDs or mutable scope evidence.
+  const ids = new Map<string, string>();
+  function intern(id: string): string {
+    if (id.length < 8) return id;
+    const existing = ids.get(id);
+    if (existing !== undefined) return existing;
+    if (ids.size >= 4096) ids.clear();
+    ids.set(id, id);
+    return id;
+  }
+  function add(content: string) {
+    let start = initial && content.charCodeAt(0) === 0xfeff ? 1 : 0;
+    initial = false;
+    while (start < content.length) {
+      const end = content.indexOf("\n", start);
+      const line = content.slice(start, end < 0 ? content.length : end);
+      start = end < 0 ? content.length : end + 1;
+      if (!line.trim()) continue;
+      let raw: unknown;
+      try { raw = JSON.parse(line); }
+      catch { continue; }
+      const event = normalizeActivityEvent(raw);
+      if (!event || (seen && !seen.add(event))) continue;
+      event.sessionID = intern(event.sessionID);
+      event.instanceID = intern(event.instanceID);
+      if (event.parentSessionID) event.parentSessionID = intern(event.parentSessionID);
+      if (event.executionID) event.executionID = intern(event.executionID);
+      if (event.kind === "work" && event.stepID) event.stepID = intern(event.stepID);
+      if (archive) archive.push(event);
+      else events.push(event);
     }
   }
-  // Both paths normalize exactly once; dedupe already validates its inputs.
-  const events = options.dedupe === false ? normalizeActivityEvents(parsed) : dedupeActivityEvents(parsed);
-  if (!options.sessionScopes && !options.parentBySessionID) return events;
-  const eligible = new Set(filterActivityEvents(events, options.sessionScopes, options.parentBySessionID).map((event) => event.sessionID));
-  return events.filter((event) => eligible.has(event.sessionID) && event.scope?.sourceScope !== "magic-message");
+  function finish() {
+    if (!options.sessionScopes && !options.parentBySessionID) return events;
+    seen?.clear();
+    const eligible = new Set(filterNormalizedActivityEvents(events, options.sessionScopes, options.parentBySessionID).map((event) => event.sessionID));
+    return events.filter((event) => eligible.has(event.sessionID) && event.scope?.sourceScope !== "magic-message");
+  }
+  return { add, finish };
 }
 
 export function serializeActivityJsonl(events: readonly ActivityEventInput[]): string {
@@ -259,14 +324,17 @@ export async function readActivityFile(
   path: string,
   options: ActivityReadOptions = {},
 ): Promise<ActivityEvent[]> {
-  let content: string;
+  let file: FileHandle;
   try {
-    content = await readLedgerText(path);
+    file = await openLedgerReader(path);
   } catch (error) {
     if (isNodeError(error) && error.code === "ENOENT") return [];
     throw error;
   }
-  return parseActivityJsonl(content, options);
+  try {
+    const size = activitySize(await file.stat({ bigint: true }));
+    return (await scanActivity(file, size, options)).events;
+  } finally { await file.close(); }
 }
 
 /** Atomically rewrites a runs file; normal reads never call this function. */

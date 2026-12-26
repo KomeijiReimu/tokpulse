@@ -179,7 +179,7 @@ test("independent producers through one lease writer converge while the reader r
   assert.ok(overlapped > 0, "live writer must overlap actual reader calls");
 });
 function countReads(path: string, fail?: { once: boolean; readFile?: boolean }) {
-  const counts = { bytes: 0, reads: 0, readFiles: 0, parsed: 0, opened: 0, closed: 0 };
+  const counts = { bytes: 0, reads: 0, readFiles: 0, parsed: 0, opened: 0, closed: 0, maxBuffer: 0, firstParseBytes: 0 };
   const open = fs.open;
   const parse = JSON.parse;
   const spies: { mockRestore(): void }[] = [];
@@ -192,6 +192,7 @@ function countReads(path: string, fail?: { once: boolean; readFile?: boolean }) 
     const readFile = file.readFile.bind(file);
     spies.push(spyOn(file, "read").mockImplementation(async (...params: any[]) => {
       counts.reads++;
+      counts.maxBuffer = Math.max(counts.maxBuffer, params[0].byteLength);
       if (fail?.once) { fail.once = false; throw Object.assign(new Error("tail EIO"), { code: "EIO" }); }
       const result = await (read as any)(...params);
       counts.bytes += result.bytesRead;
@@ -206,6 +207,7 @@ function countReads(path: string, fail?: { once: boolean; readFile?: boolean }) 
     return file;
   }));
   spies.push(spyOn(JSON, "parse").mockImplementation((text: string, reviver?: any) => {
+    if (!counts.parsed) counts.firstParseBytes = counts.bytes;
     counts.parsed++;
     return parse(text, reviver);
   }));
@@ -291,6 +293,60 @@ test("delta reader preserves partial UTF8/lines, invalid neighbors, CRLF and leg
   // confirms/deduplicates canonical facts rather than retaining all IDs here.
   assert.deepEqual(result.events.map((event) => event.eventID), ["legacy-eof", "following"]);
   assert.deepEqual((await readActivityFile(path)).map((event) => event.eventID), ["start", "中文-é-🙂", "legacy-eof", "following"]);
+});
+
+test("file, cold delta and append parse bounded chunks before EOF, including a split UTF-8 long line", async (context) => {
+  const path = join(await directory(context), "runs");
+  const chunk = 256 * 1024;
+  const seed = fact("seed"), wide = fact("🙂-wide", 1), eof = fact("eof", 2);
+  const prefix = `\uFEFF${JSON.stringify(seed)}\r\n`;
+  const line = JSON.stringify({ ...wide, ignored: "x".repeat(2 * chunk) });
+  const padding = chunk - Buffer.byteLength(prefix) - line.indexOf("🙂") - 1;
+  const content = `${prefix}${" ".repeat(padding)}${line}\r\n{bad\n\uFEFF${JSON.stringify(fact("late-bom"))}\n${JSON.stringify(seed)}\n${JSON.stringify(eof)}`;
+  await fs.writeFile(path, content);
+  const bounded = async <T>(read: () => Promise<T>) => {
+    const io = countReads(path);
+    try {
+      const result = await read();
+      assert.equal(io.counts.readFiles, 0);
+      assert.ok(io.counts.maxBuffer > 0 && io.counts.maxBuffer <= chunk);
+      assert.ok(io.counts.firstParseBytes > 0 && io.counts.firstParseBytes <= chunk + 8192);
+      assert.equal(io.counts.opened, io.counts.closed);
+      return result;
+    } finally { io.restore(); }
+  };
+  assert.deepEqual(await bounded(() => readActivityFile(path)), [seed, wide, eof]);
+  assert.deepEqual(await bounded(() => readActivityFile(path, { dedupe: false })), [seed, wide, seed, eof]);
+  const cold = await bounded(() => readActivityDelta(path));
+  assert.deepEqual(cold.events, [seed, wide, eof]);
+  await fs.appendFile(path, `\n${content}\n`);
+  const append = await bounded(() => readActivityDelta(path, cold.cursor));
+  assert.equal(append.mode, "append");
+  assert.deepEqual(append.events, [eof, wide, seed]);
+  await fs.appendFile(path, `\uFEFF${JSON.stringify(seed)}\n${JSON.stringify(wide)}`);
+  const next = await readActivityDelta(path, append.cursor);
+  assert.equal(next.mode, "append");
+  assert.deepEqual(next.events, [wide]);
+});
+
+test("small append after a long unfinished line preserves the old portion of the tail guard", async (context) => {
+  const path = join(await directory(context), "runs");
+  const event = fact("completed");
+  const partial = " ".repeat(300_000) + JSON.stringify(event).slice(0, -1);
+  await fs.writeFile(path, partial);
+  const cold = await readActivityDelta(path);
+  assert.deepEqual(cold.events, []);
+  await fs.appendFile(path, "}\n");
+  const completed = await readActivityDelta(path, cold.cursor);
+  assert.equal(completed.mode, "append");
+  assert.deepEqual(completed.events, [event]);
+  const file = await fs.open(path, "r+");
+  try { await file.write("corrected", partial.indexOf("completed"), "utf8"); }
+  finally { await file.close(); }
+  await fs.appendFile(path, JSON.stringify(fact("next")));
+  const result = await readActivityDelta(path, completed.cursor);
+  assert.equal(result.mode, "reset");
+  assert.deepEqual(result.events, [fact("corrected"), fact("next")]);
 });
 
 test("failed reads and discarded concurrent cursors never advance another caller's checkpoint", async (context) => {
@@ -411,6 +467,7 @@ test("shared safe reader rejects unsafe files without reading targets and accept
     if (kind === "directory") await fs.mkdir(path);
     if (kind === "hardlink") await fs.link(target, path);
     await assert.rejects(readLedgerText(path), /Unsafe/);
+    await assert.rejects(readActivityFile(path), /Unsafe/);
     await assert.rejects(readActivityDelta(path), /Unsafe/);
     await fs.rm(path, { recursive: true, force: true });
   }
@@ -421,6 +478,28 @@ test("shared safe reader rejects unsafe files without reading targets and accept
   await fs.writeFile(next, "second");
   await fs.rename(next, path);
   assert.equal(await readLedgerText(path), "second");
+});
+
+test("full activity reads retry an atomic replacement at open, but never a scan error", async (context) => {
+  const base = await directory(context), path = join(base, "runs"), next = join(base, "next");
+  await fs.writeFile(path, serializeActivityJsonl([fact("old")]));
+  await fs.writeFile(next, serializeActivityJsonl([fact("new")]));
+  const open = fs.open;
+  let attempts = 0;
+  const opening = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof open>) => {
+    if (String(args[0]) === path && ++attempts === 1) await fs.rename(next, path);
+    return open(...args);
+  });
+  try {
+    assert.deepEqual(await readActivityFile(path), [fact("new")]);
+    assert.equal(attempts, 2);
+  } finally { opening.mockRestore(); }
+  const failure = countReads(path, { once: true });
+  try {
+    await assert.rejects(readActivityFile(path), /tail EIO/);
+    assert.equal(failure.counts.opened, 1);
+    assert.equal(failure.counts.closed, 1);
+  } finally { failure.restore(); }
 });
 
 test("safe FD rejects deterministic check/open replacements in isolated processes and closes every opened handle", async (context) => {

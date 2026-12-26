@@ -65,21 +65,22 @@ export async function openLedgerFile(path, flags, mode = 0o600) {
     throw error;
   }
 }
-export async function readLedgerText(path) {
+export async function openLedgerReader(path) {
   const maxAttempts = 3;
   for (let attempt = 1;; attempt++) {
-    let file;
     try {
-      file = await openLedgerFile(path, constants.O_RDONLY);
+      return await openLedgerFile(path, constants.O_RDONLY);
     } catch (error) {
       if (!(error instanceof LedgerIdentityChangedError) || attempt === maxAttempts) throw error;
-      continue;
     }
-    try {
-      return await file.readFile("utf8");
-    } finally {
-      await file.close();
-    }
+  }
+}
+export async function readLedgerText(path) {
+  const file = await openLedgerReader(path);
+  try {
+    return await file.readFile("utf8");
+  } finally {
+    await file.close();
   }
 }
 
