@@ -32,10 +32,11 @@ const [subscription] = await discoverQuotaSources({ options: {}, integration: {
   list: async () => ({ data: [{ id: "openai", connections: [codex] }] }),
   connection: { active: async () => codex, resolve: async () => ({ type: "oauth", access: "fixture-access", metadata: {} }) },
 } }, {});
-globalThis.fetch = async () => Response.json({ rate_limit: {
+globalThis.fetch = async () => Response.json({ plan_type: "pro", rate_limit: {
   primary_window: { limit_window_seconds: 18000, used_percent: 25 },
   secondary_window: { limit_window_seconds: 604800, used_percent: 100 },
 } });
 const [account] = await subscription.load(AbortSignal.timeout(5000));
-assert.deepEqual(account.rows.map(r => [r.label, r.percentRemaining]), [["5h", 75], ["Weekly", 0]]);
-console.log("Packed quota engine: empty discovery, synthetic balance, and numeric remaining-window values.");
+assert.deepEqual(account.rows.map(r => [r.label, r.value]), [["5h", "75% left"], ["Weekly", "0% left"], ["Plan", "Pro"]]);
+assert.deepEqual(account.rows.map(r => r.percentRemaining), [75, 0, undefined]);
+console.log("Packed quota engine: empty discovery, synthetic balance, remaining windows and subscription plan.");

@@ -84,6 +84,19 @@ function displayRow(row: RawRow, clean: (s: string) => string): QuotaRow | undef
   };
 }
 
+function loginPlan(id: string, name: string): string | undefined {
+  // formatCredentialDisplayNames puts the alias inside the brackets and the
+  // provider's category after them. Never infer a plan from the alias itself.
+  if (id !== "openai" && id !== "copilot" && id !== "xai") return;
+  const plan = name.match(/^\[(OpenAI|Copilot|xAI)(?: .*)?\] \(([A-Za-z][A-Za-z0-9_+ -]{0,63})\)$/u);
+  if (!plan || plan[1].toLowerCase() !== id) return;
+  const value = plan[2].trim();
+  // Missing subscription data also produces Copilot (personal) or xAI SuperGrok.
+  if (id === "copilot" && value === "personal") return;
+  if (id === "xai" && value !== "Heavy" && value !== "Lite") return;
+  return value;
+}
+
 async function readAccount(
   id: string,
   label: string,
@@ -243,6 +256,10 @@ async function readAccount(
       return [{ label, rows: [], error: "Check CLI installation and sign-in" }];
     return result.accounts.map((a) => {
       const rows = a.rows.flatMap((row) => displayRow(row, clean) ?? []);
+      if (login?.connection.method === "oauth" && rows.length && !rows.some(row => row.label === "Plan")) {
+        const plan = loginPlan(id, a.name);
+        if (plan && clean(plan) === plan) rows.push({ label: "Plan", value: plan });
+      }
       const facts = a.errors[0]?.facts;
       const error = a.errors.length
         ? (accountErrors[facts?.code ?? ""] ??

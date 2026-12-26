@@ -3651,13 +3651,18 @@ function CompactQuota(props) {
   const provider = props.provider;
   const account = provider.accounts.find(item => item.active) ?? provider.accounts.find(item => item.rows.length) ?? provider.accounts[0];
   const rows = account?.rows ?? [];
-  const summaries = rows.filter(row => row.summary || provider.id === "openai" && (row.label === "5h" || row.label === "Weekly"));
-  const selected = summaries.length ? summaries : rows.slice(0, 1);
+  // A plan name belongs in the heading, but a timed Plan (e.g. Copilot) needs its own reset line.
+  const isPlanName = row => row.label === "Plan" && row.resetAt === undefined && row.percentRemaining === undefined;
+  const plan = rows.find(row => isPlanName(row) && row.value.trim());
+  const readings = rows.filter(row => !isPlanName(row));
+  const summaries = readings.filter(row => row.summary || row.label === "Plan" || provider.id === "openai" && (row.label === "5h" || row.label === "Weekly"));
+  const selected = summaries.length ? summaries : readings.slice(0, 1);
   const heading = [`Quota: ${provider.label}`];
   if (provider.accounts.length > 1 && account) heading.push(account.label);
+  if (plan) heading.push(`Plan: ${plan.value}`);
   const notes = [];
   if (provider.stale || account?.stale) notes.push("Last known");
-  if (provider.error || account?.error) notes.push("Check failed");else if (provider.accounts.some(item => item !== account && item.stale)) notes.push("Other account stale");else if (provider.accounts.some(item => item.error)) notes.push("Account unavailable");else if (provider.loading) notes.push("Checking");else if (!rows.length) notes.push("Not reported");
+  if (provider.error || account?.error) notes.push("Check failed");else if (provider.accounts.some(item => item !== account && item.stale)) notes.push("Other account stale");else if (provider.accounts.some(item => item.error)) notes.push("Account unavailable");else if (provider.loading) notes.push("Checking");else if (!readings.length && !plan) notes.push("Not reported");
   const theme = props.theme.current;
   if (!selected.some(row => row.percentRemaining !== undefined || row.resetAt !== undefined)) return (() => {
     var _el$53 = _$createElement("text");

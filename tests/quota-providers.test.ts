@@ -168,6 +168,60 @@ test("OpenAI token-sharing login status is panel-only; API-key status is unchang
   });
 });
 
+test("OpenAI plans follow each usage response, never the account alias or an email", async () => {
+  const labels = ["Work (Plus)", "Personal", "me@example.org] (Pro)", "Other"];
+  const { ctx } = fixture(labels.map(label => ["openai", "oauth", label]));
+  const [source] = await discoverQuotaSources(ctx, {});
+  const plans = ["pro", "team", undefined, "other@example.org"];
+  await transport(() => ({
+    plan_type: plans.shift(),
+    rate_limit: { primary_window: { limit_window_seconds: 18000, used_percent: 25, reset_at: Date.parse(iso) / 1000 } },
+  }), async () => {
+    const accounts = await source.load(signal);
+    assert.deepEqual(accounts.map(a => a.label), labels);
+    assert.deepEqual(accounts.map(a => a.rows.filter(r => r.label === "Plan")), [
+      [{ label: "Plan", value: "Pro" }], [{ label: "Plan", value: "Business" }], [], [],
+    ]);
+    for (const account of accounts) {
+      assert.deepEqual(account.rows[0], {
+        label: "5h", value: "75% left", percentRemaining: 75, resetAt: Date.parse(iso), summary: true,
+      });
+    }
+  });
+});
+
+test("Copilot keeps its explicit Plan row and reset instead of adding a second plan", async () => {
+  const [source] = await discoverQuotaSources(fixture([["github-copilot", "oauth"]]).ctx, {});
+  await transport(() => ({ copilot_plan: "pro", token_based_billing: true, quota_reset_date_utc: iso }), async () => {
+    const [account] = await source.load(signal);
+    assert.deepEqual(account.rows, [
+      { label: "Plan", value: "pro | usage needs billing token", resetAt: Date.parse(iso), summary: true },
+    ]);
+  });
+});
+
+test("OAuth quota rows include reported Copilot and xAI plans but not engine defaults", async () => {
+  const { ctx } = fixture([["github-copilot", "oauth"], ["xai", "oauth"]]);
+  const sources = await discoverQuotaSources(ctx, {});
+  for (const reported of [true, false]) {
+    await transport(url => {
+      if (url.host === "api.github.com") return {
+        copilot_plan: reported ? "pro" : undefined, quota_snapshots: { premium_interactions: { unlimited: true } },
+      };
+      if (url.host === "grok.com") return { subscriptions: reported
+        ? [{ status: "SUBSCRIPTION_STATUS_ACTIVE", tier: "SUBSCRIPTION_TIER_SUPER_GROK_HEAVY" }] : [] };
+      return { config: { creditUsagePercent: 25, currentPeriod: { type: "WEEKLY" } } };
+    }, async () => {
+      for (const source of sources) {
+        const [account] = await source.load(signal);
+        assert.ok(account.rows.length);
+        const plans = account.rows.filter(r => r.label === "Plan");
+        assert.deepEqual(plans, reported ? [{ label: "Plan", value: source.id === "xai" ? "Heavy" : "pro" }] : []);
+      }
+    });
+  }
+});
+
 test("Codex windows expose remaining percentages; a credit balance has no meter", async () => {
   const { ctx } = fixture([["openai", "oauth"]]);
   const [source] = await discoverQuotaSources(ctx, {});

@@ -574,7 +574,7 @@ test("connected quota follows time in compact mode and every child in expanded m
   const zone = new Intl.DateTimeFormat("en-US", { timeZoneName: "shortOffset" }).formatToParts(reset).find((part) => part.type === "timeZoneName")!.value;
   const data: QuotaSnapshot = { providers: [
     { id: "openai", label: "Codex", checkedAt: +checked, accounts: [
-      { label: "Personal", stale: true, checkedAt: +stale, error: "Rate limited", rows: [{ label: "Daily", value: "3% left" }] },
+      { label: "Personal", stale: true, checkedAt: +stale, error: "Rate limited", rows: [{ label: "Daily", value: "3% left" }, { label: "Plan", value: "Plus", summary: true }] },
       { label: "Team", active: true, checkedAt: +checked, rows: [{ label: "5h", value: "81% left", summary: true, resetAt: +reset }, { label: "Weekly", value: "62% left" }, { label: "Plan", value: "Pro" }] }] },
     { id: "credits", label: "Credits", stale: true, error: "Reconnect account", accounts: [{ label: "Work", rows: [{ label: "Balance", value: "12 USD", summary: true }, { label: "Balance", value: "15 CNY", summary: true }] }] },
   ] };
@@ -596,17 +596,20 @@ test("connected quota follows time in compact mode and every child in expanded m
   try {
     assert.doesNotMatch(await frame(), /quota/i);
     assert.equal(watching, 1);
-    publish(data);
+    const codex = data.providers[0];
+    const switched = codex.accounts.map((account, i) => ({ ...account, active: i === 0 }));
     for (const width of [20, 32]) {
       panel.width = width;
+      publish(data);
       const compact = await frame();
-      assert.match(compact, /time--.*Quota:Codex.*5h:81%left.*Weekly:62%left.*Otheraccountstale.*Quota:Credits.*Balance:12USD.*Balance:15CNY.*Lastknown.*Checkfailed.*Unabletorefresh/);
-      for (const field of ["5h: 81% left", "Weekly: 62% left", "Balance: 12 USD", "Balance: 15 CNY"]) {
+      assert.match(compact, /time--.*Quota:Codex.*Team.*Plan:Pro.*5h:81%left.*Weekly:62%left.*Otheraccountstale.*Quota:Credits.*Balance:12USD.*Balance:15CNY.*Lastknown.*Checkfailed.*Unabletorefresh/);
+      assert.equal(compact.match(/Plan:/g)?.length, 1);
+      for (const field of ["Plan: Pro", "5h: 81% left", "Weekly: 62% left", "Balance: 12 USD", "Balance: 15 CNY"]) {
         assert.ok(rendered.captureCharFrame().includes(field), `${width} columns: compact ${field} remains a whole field`);
       }
       assert.doesNotMatch(compact.split("Quota:Credits")[0], /Lastknown|Checkfailed/);
       assert.ok(compact.includes(`5h:81%leftResetsDec2,2026,13:00${zone}Weekly:62%left`));
-      assert.doesNotMatch(compact, /Plan|Personal|Checked/);
+      assert.doesNotMatch(compact, /Personal|Plus|Checked/);
       ui.togglePulse(store);
       const expanded = await frame();
       assert.match(expanded, /CHILDAGENTS.*anthropic\/claude.*QUOTA.*Codex.*Personal.*Daily:3%left.*Team\(active\).*5h:81%left.*Resets.*Weekly:62%leftPlan:Pro/);
@@ -618,12 +621,22 @@ test("connected quota follows time in compact mode and every child in expanded m
       assert.match(expanded, /Credits.*Checkfailed:Reconnectaccount.*Balance:12USDBalance:15CNY/);
       assert.equal(expanded.match(/Codex/g)?.length, 1);
       ui.togglePulse(store);
+      publish({ providers: [{ ...codex, accounts: switched }] });
+      const personal = await frame();
+      assert.match(personal, /Quota:Codex.*Personal.*Plan:Plus.*Daily:3%left.*Lastknown.*Checkfailed/);
+      assert.equal(personal.match(/Plan:/g)?.length, 1, "a primary plan is not repeated as a reading");
+      assert.doesNotMatch(personal, /Team|Pro|Resets/);
+      publish({ providers: [{ ...codex, accounts: [{ ...switched[0], rows: switched[0].rows.slice(0, 1) }, switched[1]] }] });
+      const withoutPlan = await frame();
+      assert.match(withoutPlan, /Personal.*Daily:3%left/);
+      assert.doesNotMatch(withoutPlan, /Plan|Plus|Pro|Team/);
     }
-    const codex = data.providers[0];
-    publish({ providers: [{ ...codex, accounts: codex.accounts.map((account, i) => ({ ...account, active: i === 0 })) }] });
-    const switched = await frame();
-    assert.match(switched, /Quota:Codex.*Personal.*Daily:3%left.*Lastknown.*Checkfailed/);
-    assert.doesNotMatch(switched, /Resets/);
+    publish({ providers: [{ id: "copilot", label: "Copilot", accounts: [{ label: "Work", rows: [
+      { label: "Plan", value: "Pro | usage needs billing token", summary: true, resetAt: +reset },
+    ] }] }] });
+    const timedPlan = await frame();
+    assert.ok(timedPlan.includes(`Plan:Pro|usageneedsbillingtokenResetsDec2,2026,13:00${zone}`));
+    assert.equal(timedPlan.match(/Plan:/g)?.length, 1);
     assert.equal(starts, 1, "expansion, clock and snapshot updates must not restart polling");
     ui.cacheSessionParentFromEvent(store, { type: "session.updated", properties: { info: { id: "root", agent: "historian" } } });
     store.bump(); assert.doesNotMatch(await frame(), /Quota|TokenPulse/);
@@ -638,6 +651,7 @@ test("native remaining bars keep exact readings, align windows and reflow at 20 
     { label: "Weekly", value: "25% left · 75 calls / 100 calls · 25 calls left", percentRemaining: 25, resetAt: +new Date(2026, 11, 27, 15, 30) },
     { label: "Daily", value: "100% left", percentRemaining: 100 },
     { label: "Balance", value: "0 USD" }, { label: "Status", value: "Eligible for 90% discount" },
+    { label: "Plan", value: "Enterprise Plus (annual)" },
   ].map((row) => ({ ...row, summary: true }));
   for (const surface of ["folded", "expanded", "panel"] as const) {
     const api = host(32, 160);
@@ -677,6 +691,11 @@ test("native remaining bars keep exact readings, align windows and reflow at 20 
           if (width === 32) assert.ok(lines[i].includes(`${label}:`), "roomy metrics fit on one line");
         }
         const text = frame.replace(/\s/g, "");
+        assert.equal(text.match(/Plan:EnterprisePlus\(annual\)/g)?.length, 1);
+        if (surface === "folded") {
+          assert.match(text, /Quota:Meter·?Plan:EnterprisePlus\(annual\)5h:/);
+          assert.doesNotMatch(frame.slice(frame.indexOf("Quota:"), frame.indexOf("5h:")), /\n[ \t]*\n/);
+        }
         assert.match(text, /75calls\/100calls·?25callsleft/);
         assert.match(text, /Balance:0USD.*Status:Eligiblefor90%discount/);
         assert.match(text, /0%leftResetsDec22,2026,09:51GMT.*Weekly:/);
@@ -691,6 +710,7 @@ test("native remaining bars keep exact readings, align windows and reflow at 20 
       ] }] }] });
       await rendered.renderOnce(); await rendered.renderOnce();
       assert.match(rendered.captureCharFrame().replace(/\s/g, ""), /Weekly团队allowance:━┄+0\.25%left1request/);
+      assert.doesNotMatch(rendered.captureCharFrame(), /Plan:|Enterprise/);
       publish({ providers: [{ id: "meter", label: "Meter", accounts: [{ label: "Work", rows: rows.slice(3) }] }] });
       await rendered.renderOnce();
       assert.doesNotMatch(rendered.captureCharFrame(), /[━┄]/, "status mentioning a percentage and currency balances are not meters");
