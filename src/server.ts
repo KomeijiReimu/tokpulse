@@ -27,8 +27,8 @@ import { createTotalsStorage, isCorruptTotalsError, type TotalsStorage, type Ses
 import { normalizeAgentName } from "./agent-names.js";
 import { configuredHistoryPath, migrateDefaultLedgers, removeLegacyWriterLocks } from "./storage-paths.js";
 import { createScopeRegistry, coerceScopeEvidence, mergeScopeEvidence, type ScopeRegistry, type CompactScopeEvidence } from "./scope.js";
-import { createV2EventAdapter, isContentOnlyEvent, isV2ControlEvent, readV2Idle, type V2ServerContext } from "./v2-server.js";
-import { registerQuotaService } from "./quota-service.js";
+import { createV2EventAdapter, isContentOnlyEvent, readV2Idle, type V2ServerContext } from "./v2-server.js";
+import { attachRecorder, warn, type RecordingContext } from "./v2-lifecycle.js";
 import { prepareLedgerPaths, acquireWriterLease, recoverHistoryFile, createReliableActivityWriter, createUsageCommitter,
   type ReliableActivityWriter, type UsageCommitter } from "./persistence.js";
 
@@ -467,7 +467,6 @@ function reconciliationRequestDirectory(result: AnyRecord, suppliedDirectory: st
     return header ? decodeURIComponent(header) || undefined : undefined;
   } catch { return; }
 }
-const activityInitializationQueues = new Map<string, Promise<void>>();
 const contentMetadataByRuntime = new WeakMap<Map<string, ActiveState>, ContentMetadataCache>();
 interface ResponseRuntime {
   current: Map<string, string>;
@@ -555,10 +554,13 @@ export function recordPartMetadata(active: Map<string, ActiveState>, properties:
   if (signal) state.timing = applyFirstResponseSignal(state.timing ?? { start: state.startedAt }, signal);
 }
 
-export const server: Plugin = async (input: PluginInput, pluginOptions?: PluginOptions) => {
+export const server: Plugin = openLedgers;
+
+type ClosedSources = Map<string, "activity" | "terminal">;
+
+async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, closedSources?: ClosedSources) {
   const shutdown = new AbortController();
-  const externalSignal = (input as AnyRecord).v2Signal as AbortSignal | undefined;
-  const shutdownSignal = externalSignal ? AbortSignal.any([shutdown.signal, externalSignal]) : shutdown.signal;
+  const shutdownSignal = shutdown.signal;
   const options = resolveOptions(pluginOptions ?? (input as AnyRecord).options ?? (input as AnyRecord).config);
   const baseDirectory = resolveProjectDirectory(input);
   const paths = await prepareLedgerPaths(baseDirectory, options);
@@ -591,7 +593,7 @@ export const server: Plugin = async (input: PluginInput, pluginOptions?: PluginO
   });
   pendingUsageByStorage.set(storage, recovery.pendingCount);
   if (recovery.pendingCount) warn(`usage recovery incomplete; ${recovery.pendingCount} records pending retry`, recovery.error);
-  let eventQueue: Promise<void> = initializeActivityRuntime(activity);
+  let eventQueue: Promise<void> = initializeActivityRuntime(activity, closedSources);
   await eventQueue;
   await removeLegacyWriterLocks(baseDirectory, paths);
   const active = new Map<string, ActiveState>();
@@ -831,9 +833,7 @@ export const server: Plugin = async (input: PluginInput, pluginOptions?: PluginO
         metadata: source.pendingSessionMetadata.size, scopes: source.scopeDirty.size, messages: source.pendingMessageScopes.size });
     }
     disposeContentMetadata(metadata);
-    await lease.release();
-  })();
-  (input as AnyRecord).registerV2Drain?.(dispose);
+  })().finally(() => lease.release());
   return { event, dispose, runtimeStats: () => ({ activeResponses: active.size,
     retainedProgress: metadata.progress.size, retainedRoles: metadata.roles.size,
     durablePending: source.pendingPersistence.size + (pendingUsageByStorage.get(storage) ?? 0), sourcePending: source.pendingPersistence.size,
@@ -844,7 +844,7 @@ export const server: Plugin = async (input: PluginInput, pluginOptions?: PluginO
     compactActivityIdentities: activity.writtenFacts.size, pendingMetadata: source.jobs.length + source.workers,
     metadata: { ...source.queryStats, queued: source.jobs.length, workers: source.workers } }) };
   } catch (error) { shutdown.abort(); await lease.release(); throw error; }
-};
+}
 
 export function resolveProjectDirectory(input: Pick<PluginInput, "directory" | "worktree">): string {
   if (typeof input.worktree === "string" && input.worktree.length > 0 && input.worktree !== "/") {
@@ -858,22 +858,19 @@ export function resolveHistoryPath(baseDirectory: string, configuredPath?: strin
   return path.startsWith("/") ? path : joinPath(baseDirectory, path);
 }
 
-function initializeActivityRuntime(runtime: ActivityRuntime): Promise<void> {
-  const key = runtime.ledger.path;
-  const previous = activityInitializationQueues.get(key) ?? Promise.resolve();
-  const result = previous.then(() => initializeActivityRuntimeNow(runtime));
-  const settled = result.then(() => undefined, () => undefined);
-  activityInitializationQueues.set(key, settled);
-  void settled.then(() => { if (activityInitializationQueues.get(key) === settled) activityInitializationQueues.delete(key); });
-  return result;
-}
-
-async function initializeActivityRuntimeNow(runtime: ActivityRuntime): Promise<void> {
+// Startup and recovery already hold the exclusive lease for this ledger.
+async function initializeActivityRuntime(runtime: ActivityRuntime, closedSources?: ClosedSources): Promise<void> {
   const existing = await runtime.ledger.read({ dedupe: false });
   const maxSeqByInstance = new Map<string, number>();
   const recoveryEventIDs = new Set<string>();
+  const finished = new Set<string>();
   for (const event of existing) {
-    runtime.writtenFacts.add(activityFactKey(event));
+    // The new writer has a fresh instance ID: its local fact keys can never
+    // match old ones. Index host identities instead. A synthetic gap/recovery
+    // stop has no source ID and does not prove that execution finished.
+    if (closedSources && event.kind === "lifecycle" && event.executionID && event.sourceEventID && !isActiveState(event.state)) {
+      finished.add(JSON.stringify([event.sessionID, event.instanceID, event.executionID]));
+    }
     if (event.seq !== undefined) {
       maxSeqByInstance.set(
         event.instanceID,
@@ -882,6 +879,13 @@ async function initializeActivityRuntimeNow(runtime: ActivityRuntime): Promise<v
     }
     if (event.eventID.startsWith(`${ACTIVITY_EVENT_NAMESPACE}:recovery:`)) {
       recoveryEventIDs.add(event.eventID);
+    }
+  }
+  if (closedSources && finished.size) for (const event of existing) {
+    if (event.sourceEventID && event.executionID && (event.kind === "work" || event.kind === "lifecycle")
+      && finished.has(JSON.stringify([event.sessionID, event.instanceID, event.executionID]))) {
+      const terminal = event.kind === "lifecycle" && !isActiveState(event.state);
+      closedSources.set(JSON.stringify([event.sessionID, event.sourceEventID]), terminal ? "terminal" : "activity");
     }
   }
   runtime.nextSeq = (maxSeqByInstance.get(runtime.instanceID) ?? 0) + 1;
@@ -2476,12 +2480,6 @@ function hasNumber(value: unknown): value is number {
   return numberOrUndefined(value) !== undefined;
 }
 
-function warn(message: string, error?: unknown): void {
-  const detail = error instanceof Error ? error.message : undefined;
-  if (detail) console.warn(`[oc-tps] ${message}: ${detail}`);
-  else console.warn(`[oc-tps] ${message}`);
-}
-
 function asRecord(value: unknown): AnyRecord | undefined {
   return isRecord(value) ? value : undefined;
 }
@@ -2490,10 +2488,16 @@ function isRecord(value: unknown): value is AnyRecord {
   return typeof value === "object" && value !== null;
 }
 
-/** V1 hooks are retained explicitly; V2 loads setup, never returned hooks. */
-export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> {
+/** Share only the recorder, never the host's subscription, RPC or credentials. */
+export function setup(ctx: V2ServerContext): Promise<() => Promise<void>> {
+  const { historyPath, runsPath, totalsPath, maxRecords } = resolveOptions(ctx.options);
+  const key = JSON.stringify([ctx.location.directory, ctx.location.workspaceID,
+    configuredHistoryPath(historyPath), runsPath, totalsPath, maxRecords]);
+  return attachRecorder(ctx, key, openV2Recorder);
+}
+
+async function openV2Recorder(ctx: RecordingContext) {
   const controller = new AbortController();
-  const backendController = new AbortController();
   const budget = createQueryBudget(controller.signal);
   const metadataCache = new Map<string, { session: AnyRecord; at: number }>();
   let metadataEpoch = 0;
@@ -2511,13 +2515,10 @@ export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> 
     return session;
   };
   const adapter = createV2EventAdapter();
-  let drainBackend = () => Promise.resolve();
   const input = {
     directory: ctx.location.directory, worktree: ctx.location.directory,
     project: ctx.location.project,
-    v2Signal: backendController.signal,
     onActivityGap: () => adapter.invalidate(),
-    registerV2Drain: (drain: () => Promise<void>) => { drainBackend = drain; },
     client: { session: { get: async (parameters: { sessionID: string; classificationOnly?: boolean }, options: { signal: AbortSignal }) => {
       const signal = AbortSignal.any([controller.signal, options.signal]);
       const session = await getSession(parameters.sessionID, signal);
@@ -2534,10 +2535,9 @@ export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> 
       return readV2Idle({ ...ctx, session: { get: ({ sessionID }: { sessionID: string }) => getSession(sessionID, combined, true) } } as V2ServerContext, sessionID, combined);
     },
   } as unknown as PluginInput;
-  let hooks: Awaited<ReturnType<typeof server>>;
-  const quota = await registerQuotaService(ctx);
-  try { hooks = await server(input, ctx.options); }
-  catch (error) { controller.abort(); backendController.abort(); adapter.clear(); await quota?.dispose(); throw error; }
+  const closedSources: ClosedSources = new Map();
+  const hooks = await openLedgers(input, ctx.options, closedSources);
+  let historical: ReturnType<typeof createV2EventAdapter> | undefined;
   // Execution transitions in the public stream can omit location even though
   // adjacent model-step events are scoped. Never discard their original time,
   // and never infer ownership from the frontend or the currently open route.
@@ -2549,7 +2549,6 @@ export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> 
   const requests = new Set<Promise<void>>();
   let delivery = Promise.resolve();
   let workers = 0;
-  let connected = false;
   const enqueue = (job: () => Promise<void>) => {
     // Admission is stopped by the subscription signal. Once admitted, a
     // delivery owns its place and must drain even if disposal arrives now.
@@ -2566,11 +2565,29 @@ export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> 
     }
   };
   const sever = async (sessionID?: string) => {
-    await hooks.event?.({ event: { type: "pulse.observation.gap", sessionID } } as any);
+    await hooks.event({ event: { type: "pulse.observation.gap", sessionID } });
     adapter.invalidate(sessionID);
     if (sessionID) activeDirectories.delete(sessionID); else activeDirectories.clear();
   };
   const apply = async (event: AnyRecord, session?: AnyRecord) => {
+    const sessionID = event.data?.sessionID;
+    const priorSource = closedSources.size && closedSources.get(JSON.stringify([sessionID, event.id]));
+    if (priorSource) {
+      // Keep already closed steps out of the live adapter entirely. Even a
+      // discarded busy output would leave it owning the next moved step.
+      // Usage can still need repair, independently of the activity ledger.
+      if (event.type.startsWith("session.step.")) {
+        historical ??= createV2EventAdapter();
+        for (const prior of historical.events(event)) {
+          if (prior.type === "message.updated") await hooks.event({ event: { ...prior, replay: true } });
+        }
+        return;
+      }
+      // A previous observer may have missed a start that we did see.
+      const local = activeDirectories.get(sessionID);
+      if (priorSource !== "terminal" || !local || event.created < local.timestamp
+        || (local.sequence !== undefined && event.durable?.seq < local.sequence)) return;
+    }
     for (const adapted of adapter.events(event)) {
       const sid = adapted.properties?.sessionID;
       const state = lifecycleStateForEvent(adapted.type, adapted.properties ?? {}, adapted);
@@ -2587,8 +2604,8 @@ export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> 
       // Reuse the verified session entity in the normal scope/ancestry guards
       // before applying its queued lifecycle; known MC proof is not discarded
       // merely because this lookup was initially needed for location.
-      await hooks.event?.({ event: session
-        ? { ...adapted, properties: { ...adapted.properties, session } } : adapted } as any);
+      await hooks.event({ event: session
+        ? { ...adapted, properties: { ...adapted.properties, session } } : adapted });
     }
   };
   const flush = async (sessionID: string, directory: string, session?: AnyRecord) => {
@@ -2628,16 +2645,12 @@ export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> 
       void request.finally(() => { requests.delete(request); pump(); });
     }
   };
-  const receive = (event: AnyRecord) => {
-    return enqueue(async () => {
-    if (event.type === "server.connected") {
-      if (connected) {
-        for (const entry of pending.values()) entry.controller?.abort();
-        pending.clear(); lookups.length = 0; metadataCache.clear(); directories.clear(); metadataEpoch++;
-        await sever();
-      }
-      connected = true;
-      await apply(event); return;
+  const receive = (event: AnyRecord | undefined) => enqueue(async () => {
+    if (!event) {
+      for (const entry of pending.values()) entry.controller?.abort();
+      pending.clear(); lookups.length = 0; metadataCache.clear(); directories.clear(); metadataEpoch++;
+      await sever();
+      return;
     }
     const data = asRecord(event.data);
     const dataLocation = asRecord(data?.location);
@@ -2695,55 +2708,16 @@ export async function setup(ctx: V2ServerContext): Promise<() => Promise<void>> 
     if (entry.events.length >= 64) { await sever(sessionID); entry.events.length = 0; }
     entry.events.push(event);
     pump();
-    });
-  };
-  const subscription = (async () => {
-    let failures = 0;
-    while (!controller.signal.aborted) {
-      try {
-        for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
-          if (controller.signal.aborted) break;
-          const type = event.type;
-          if (!isV2ControlEvent(type)) {
-            switch (type) {
-              case "credential.updated": case "credential.switched": case "integration.updated": quota?.invalidate();
-            }
-            continue;
-          }
-          await receive(event);
-        }
-      } catch (error) {
-        if (!controller.signal.aborted) warn("V2 event subscription interrupted", error);
-      }
-      if (controller.signal.aborted) break;
-      quota?.invalidate(); // Credential notifications might have been missed during the gap.
-      await enqueue(async () => {
-        for (const entry of pending.values()) entry.controller?.abort();
-        pending.clear(); lookups.length = 0; metadataCache.clear(); directories.clear(); metadataEpoch++; connected = false;
-        await sever();
-      });
-      // Recover on throw AND EOF; this is subscription backoff, not ledger or
-      // model polling. A new observation epoch never bridges the unknown gap.
-      await new Promise<void>((resolve) => {
-        const finish = () => { clearTimeout(timer); controller.signal.removeEventListener("abort", finish); resolve(); };
-        const timer = setTimeout(finish, Math.min(1000, 25 * 2 ** Math.min(failures++, 6)));
-        controller.signal.addEventListener("abort", finish, { once: true });
-      });
-    }
-  })();
-  return async () => {
+  });
+  return { receive, async close() {
     controller.abort();
     for (const entry of pending.values()) entry.controller?.abort();
-    try { await quota?.dispose(); }
-    finally {
-      await subscription; await delivery;
-      // Known/scoped admitted events have now released any provable prefix.
-      // Remaining unknown-directory observations cannot safely be written.
-      pending.clear(); lookups.length = 0;
-      await Promise.allSettled(requests);
-      backendController.abort(); await drainBackend(); adapter.clear();
-    }
-  };
+    await delivery;
+    pending.clear(); lookups.length = 0;
+    await Promise.allSettled(requests);
+    await hooks.dispose();
+    adapter.clear();
+  } };
 }
 
 const plugin: PluginModule & { setup: typeof setup } = { id: "oc-tps", server, setup };

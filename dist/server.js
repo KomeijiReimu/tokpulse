@@ -10,8 +10,8 @@ import { createTotalsStorage, isCorruptTotalsError } from "./totals-storage.js";
 import { normalizeAgentName } from "./agent-names.js";
 import { configuredHistoryPath, migrateDefaultLedgers, removeLegacyWriterLocks } from "./storage-paths.js";
 import { createScopeRegistry, coerceScopeEvidence, mergeScopeEvidence } from "./scope.js";
-import { createV2EventAdapter, isContentOnlyEvent, isV2ControlEvent, readV2Idle } from "./v2-server.js";
-import { registerQuotaService } from "./quota-service.js";
+import { createV2EventAdapter, isContentOnlyEvent, readV2Idle } from "./v2-server.js";
+import { attachRecorder, warn } from "./v2-lifecycle.js";
 import { prepareLedgerPaths, acquireWriterLease, recoverHistoryFile, createReliableActivityWriter, createUsageCommitter } from "./persistence.js";
 const ACTIVITY_EVENT_NAMESPACE = "oc-tps";
 const PARENT_LOOKUP_TIMEOUT_MS = 200;
@@ -424,7 +424,6 @@ function reconciliationRequestDirectory(result, suppliedDirectory) {
     return;
   }
 }
-const activityInitializationQueues = new Map();
 const contentMetadataByRuntime = new WeakMap();
 const responsesByRuntime = new WeakMap();
 function responseRuntime(active) {
@@ -518,10 +517,10 @@ export function recordPartMetadata(active, properties, now, event = {}) {
     start: state.startedAt
   }, signal);
 }
-export const server = async (input, pluginOptions) => {
+export const server = openLedgers;
+async function openLedgers(input, pluginOptions, closedSources) {
   const shutdown = new AbortController();
-  const externalSignal = input.v2Signal;
-  const shutdownSignal = externalSignal ? AbortSignal.any([shutdown.signal, externalSignal]) : shutdown.signal;
+  const shutdownSignal = shutdown.signal;
   const options = resolveOptions(pluginOptions ?? input.options ?? input.config);
   const baseDirectory = resolveProjectDirectory(input);
   const paths = await prepareLedgerPaths(baseDirectory, options);
@@ -571,7 +570,7 @@ export const server = async (input, pluginOptions) => {
     });
     pendingUsageByStorage.set(storage, recovery.pendingCount);
     if (recovery.pendingCount) warn(`usage recovery incomplete; ${recovery.pendingCount} records pending retry`, recovery.error);
-    let eventQueue = initializeActivityRuntime(activity);
+    let eventQueue = initializeActivityRuntime(activity, closedSources);
     await eventQueue;
     await removeLegacyWriterLocks(baseDirectory, paths);
     const active = new Map();
@@ -875,9 +874,7 @@ export const server = async (input, pluginOptions) => {
         });
       }
       disposeContentMetadata(metadata);
-      await lease.release();
-    })();
-    input.registerV2Drain?.(dispose);
+    })().finally(() => lease.release());
     return {
       event,
       dispose,
@@ -907,7 +904,7 @@ export const server = async (input, pluginOptions) => {
     await lease.release();
     throw error;
   }
-};
+}
 export function resolveProjectDirectory(input) {
   if (typeof input.worktree === "string" && input.worktree.length > 0 && input.worktree !== "/") {
     return input.worktree;
@@ -918,30 +915,33 @@ export function resolveHistoryPath(baseDirectory, configuredPath) {
   const path = configuredHistoryPath(configuredPath);
   return path.startsWith("/") ? path : joinPath(baseDirectory, path);
 }
-function initializeActivityRuntime(runtime) {
-  const key = runtime.ledger.path;
-  const previous = activityInitializationQueues.get(key) ?? Promise.resolve();
-  const result = previous.then(() => initializeActivityRuntimeNow(runtime));
-  const settled = result.then(() => undefined, () => undefined);
-  activityInitializationQueues.set(key, settled);
-  void settled.then(() => {
-    if (activityInitializationQueues.get(key) === settled) activityInitializationQueues.delete(key);
-  });
-  return result;
-}
-async function initializeActivityRuntimeNow(runtime) {
+
+// Startup and recovery already hold the exclusive lease for this ledger.
+async function initializeActivityRuntime(runtime, closedSources) {
   const existing = await runtime.ledger.read({
     dedupe: false
   });
   const maxSeqByInstance = new Map();
   const recoveryEventIDs = new Set();
+  const finished = new Set();
   for (const event of existing) {
-    runtime.writtenFacts.add(activityFactKey(event));
+    // The new writer has a fresh instance ID: its local fact keys can never
+    // match old ones. Index host identities instead. A synthetic gap/recovery
+    // stop has no source ID and does not prove that execution finished.
+    if (closedSources && event.kind === "lifecycle" && event.executionID && event.sourceEventID && !isActiveState(event.state)) {
+      finished.add(JSON.stringify([event.sessionID, event.instanceID, event.executionID]));
+    }
     if (event.seq !== undefined) {
       maxSeqByInstance.set(event.instanceID, Math.max(maxSeqByInstance.get(event.instanceID) ?? 0, event.seq));
     }
     if (event.eventID.startsWith(`${ACTIVITY_EVENT_NAMESPACE}:recovery:`)) {
       recoveryEventIDs.add(event.eventID);
+    }
+  }
+  if (closedSources && finished.size) for (const event of existing) {
+    if (event.sourceEventID && event.executionID && (event.kind === "work" || event.kind === "lifecycle") && finished.has(JSON.stringify([event.sessionID, event.instanceID, event.executionID]))) {
+      const terminal = event.kind === "lifecycle" && !isActiveState(event.state);
+      closedSources.set(JSON.stringify([event.sessionID, event.sourceEventID]), terminal ? "terminal" : "activity");
     }
   }
   runtime.nextSeq = (maxSeqByInstance.get(runtime.instanceID) ?? 0) + 1;
@@ -2164,10 +2164,6 @@ function numberOrUndefined(value) {
 function hasNumber(value) {
   return numberOrUndefined(value) !== undefined;
 }
-function warn(message, error) {
-  const detail = error instanceof Error ? error.message : undefined;
-  if (detail) console.warn(`[oc-tps] ${message}: ${detail}`);else console.warn(`[oc-tps] ${message}`);
-}
 function asRecord(value) {
   return isRecord(value) ? value : undefined;
 }
@@ -2175,10 +2171,19 @@ function isRecord(value) {
   return typeof value === "object" && value !== null;
 }
 
-/** V1 hooks are retained explicitly; V2 loads setup, never returned hooks. */
-export async function setup(ctx) {
+/** Share only the recorder, never the host's subscription, RPC or credentials. */
+export function setup(ctx) {
+  const {
+    historyPath,
+    runsPath,
+    totalsPath,
+    maxRecords
+  } = resolveOptions(ctx.options);
+  const key = JSON.stringify([ctx.location.directory, ctx.location.workspaceID, configuredHistoryPath(historyPath), runsPath, totalsPath, maxRecords]);
+  return attachRecorder(ctx, key, openV2Recorder);
+}
+async function openV2Recorder(ctx) {
   const controller = new AbortController();
-  const backendController = new AbortController();
   const budget = createQueryBudget(controller.signal);
   const metadataCache = new Map();
   let metadataEpoch = 0;
@@ -2204,16 +2209,11 @@ export async function setup(ctx) {
     return session;
   };
   const adapter = createV2EventAdapter();
-  let drainBackend = () => Promise.resolve();
   const input = {
     directory: ctx.location.directory,
     worktree: ctx.location.directory,
     project: ctx.location.project,
-    v2Signal: backendController.signal,
     onActivityGap: () => adapter.invalidate(),
-    registerV2Drain: drain => {
-      drainBackend = drain;
-    },
     client: {
       session: {
         get: async (parameters, options) => {
@@ -2241,17 +2241,9 @@ export async function setup(ctx) {
       }, sessionID, combined);
     }
   };
-  let hooks;
-  const quota = await registerQuotaService(ctx);
-  try {
-    hooks = await server(input, ctx.options);
-  } catch (error) {
-    controller.abort();
-    backendController.abort();
-    adapter.clear();
-    await quota?.dispose();
-    throw error;
-  }
+  const closedSources = new Map();
+  const hooks = await openLedgers(input, ctx.options, closedSources);
+  let historical;
   // Execution transitions in the public stream can omit location even though
   // adjacent model-step events are scoped. Never discard their original time,
   // and never infer ownership from the frontend or the currently open route.
@@ -2262,7 +2254,6 @@ export async function setup(ctx) {
   const requests = new Set();
   let delivery = Promise.resolve();
   let workers = 0;
-  let connected = false;
   const enqueue = job => {
     // Admission is stopped by the subscription signal. Once admitted, a
     // delivery owns its place and must drain even if disposal arrives now.
@@ -2280,7 +2271,7 @@ export async function setup(ctx) {
     }
   };
   const sever = async sessionID => {
-    await hooks.event?.({
+    await hooks.event({
       event: {
         type: "pulse.observation.gap",
         sessionID
@@ -2290,6 +2281,28 @@ export async function setup(ctx) {
     if (sessionID) activeDirectories.delete(sessionID);else activeDirectories.clear();
   };
   const apply = async (event, session) => {
+    const sessionID = event.data?.sessionID;
+    const priorSource = closedSources.size && closedSources.get(JSON.stringify([sessionID, event.id]));
+    if (priorSource) {
+      // Keep already closed steps out of the live adapter entirely. Even a
+      // discarded busy output would leave it owning the next moved step.
+      // Usage can still need repair, independently of the activity ledger.
+      if (event.type.startsWith("session.step.")) {
+        historical ??= createV2EventAdapter();
+        for (const prior of historical.events(event)) {
+          if (prior.type === "message.updated") await hooks.event({
+            event: {
+              ...prior,
+              replay: true
+            }
+          });
+        }
+        return;
+      }
+      // A previous observer may have missed a start that we did see.
+      const local = activeDirectories.get(sessionID);
+      if (priorSource !== "terminal" || !local || event.created < local.timestamp || local.sequence !== undefined && event.durable?.seq < local.sequence) return;
+    }
     for (const adapted of adapter.events(event)) {
       const sid = adapted.properties?.sessionID;
       const state = lifecycleStateForEvent(adapted.type, adapted.properties ?? {}, adapted);
@@ -2310,7 +2323,7 @@ export async function setup(ctx) {
       // Reuse the verified session entity in the normal scope/ancestry guards
       // before applying its queued lifecycle; known MC proof is not discarded
       // merely because this lookup was initially needed for location.
-      await hooks.event?.({
+      await hooks.event({
         event: session ? {
           ...adapted,
           properties: {
@@ -2368,161 +2381,100 @@ export async function setup(ctx) {
       });
     }
   };
-  const receive = event => {
-    return enqueue(async () => {
-      if (event.type === "server.connected") {
-        if (connected) {
-          for (const entry of pending.values()) entry.controller?.abort();
-          pending.clear();
-          lookups.length = 0;
-          metadataCache.clear();
-          directories.clear();
-          metadataEpoch++;
-          await sever();
-        }
-        connected = true;
-        await apply(event);
-        return;
+  const receive = event => enqueue(async () => {
+    if (!event) {
+      for (const entry of pending.values()) entry.controller?.abort();
+      pending.clear();
+      lookups.length = 0;
+      metadataCache.clear();
+      directories.clear();
+      metadataEpoch++;
+      await sever();
+      return;
+    }
+    const data = asRecord(event.data);
+    const dataLocation = asRecord(data?.location);
+    const location = event.location ?? dataLocation;
+    const sessionID = typeof data?.sessionID === "string" ? data.sessionID : undefined;
+    if (event.location && event.location.directory !== ctx.location.directory || dataLocation && dataLocation.directory !== ctx.location.directory) {
+      if (sessionID) {
+        // Contradictory envelopes are not ownership proof for either location.
+        const foreign = event.location?.directory !== ctx.location.directory ? event.location?.directory : dataLocation?.directory;
+        const wasLocal = directories.get(sessionID) === ctx.location.directory || activeDirectories.has(sessionID);
+        directories.delete(sessionID);
+        metadataCache.delete(sessionID);
+        if (wasLocal) await sever(sessionID);
+        await flush(sessionID, typeof foreign === "string" ? foreign : "");
       }
-      const data = asRecord(event.data);
-      const dataLocation = asRecord(data?.location);
-      const location = event.location ?? dataLocation;
-      const sessionID = typeof data?.sessionID === "string" ? data.sessionID : undefined;
-      if (event.location && event.location.directory !== ctx.location.directory || dataLocation && dataLocation.directory !== ctx.location.directory) {
-        if (sessionID) {
-          // Contradictory envelopes are not ownership proof for either location.
-          const foreign = event.location?.directory !== ctx.location.directory ? event.location?.directory : dataLocation?.directory;
-          const wasLocal = directories.get(sessionID) === ctx.location.directory || activeDirectories.has(sessionID);
-          directories.delete(sessionID);
-          metadataCache.delete(sessionID);
-          if (wasLocal) await sever(sessionID);
-          await flush(sessionID, typeof foreign === "string" ? foreign : "");
-        }
-        return;
+      return;
+    }
+    if (location) {
+      if (sessionID) {
+        rememberDirectory(sessionID, ctx.location.directory);
+        await flush(sessionID, ctx.location.directory);
       }
-      if (location) {
-        if (sessionID) {
-          rememberDirectory(sessionID, ctx.location.directory);
-          await flush(sessionID, ctx.location.directory);
-        }
-        await apply(event);
-        return;
+      await apply(event);
+      return;
+    }
+    if (!event.type.startsWith("session.")) {
+      await apply(event);
+      return;
+    }
+    // Only lifecycle facts need deferred location proof. Never buffer content
+    // or make streaming deltas trigger metadata requests or ledger writes.
+    if (!sessionID || !["session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.retry.scheduled", "session.status", "session.idle"].includes(event.type)) return;
+    const directory = directories.get(sessionID);
+    if (directory !== undefined) {
+      if (directory === ctx.location.directory) await apply(event);
+      return;
+    }
+    let entry = pending.get(sessionID);
+    if (!entry) {
+      if (pending.size >= 256) {
+        const oldest = pending.keys().next().value;
+        const evicted = pending.get(oldest);
+        await sever(oldest);
+        evicted.controller?.abort();
+        pending.delete(oldest);
+        const queued = lookups.findIndex(item => item.entry === evicted);
+        if (queued >= 0) lookups.splice(queued, 1);
       }
-      if (!event.type.startsWith("session.")) {
-        await apply(event);
-        return;
-      }
-      // Only lifecycle facts need deferred location proof. Never buffer content
-      // or make streaming deltas trigger metadata requests or ledger writes.
-      if (!sessionID || !["session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.retry.scheduled", "session.status", "session.idle"].includes(event.type)) return;
-      const directory = directories.get(sessionID);
-      if (directory !== undefined) {
-        if (directory === ctx.location.directory) await apply(event);
-        return;
-      }
-      let entry = pending.get(sessionID);
-      if (!entry) {
-        if (pending.size >= 256) {
-          const oldest = pending.keys().next().value;
-          const evicted = pending.get(oldest);
-          await sever(oldest);
-          evicted.controller?.abort();
-          pending.delete(oldest);
-          const queued = lookups.findIndex(item => item.entry === evicted);
-          if (queued >= 0) lookups.splice(queued, 1);
-        }
-        entry = {
-          events: [],
-          queued: true
-        };
-        pending.set(sessionID, entry);
-        lookups.push({
-          sessionID,
-          entry
-        });
-      } else if (!entry.queued && !entry.controller) {
-        // Retry only on a new lifecycle event, never on a timer or ledger poll.
-        entry.queued = true;
-        lookups.push({
-          sessionID,
-          entry
-        });
-      }
-      // If proof stays unavailable under a flood, discard the unproven prefix
-      // rather than dropping just an idle/terminal and bridging an unknown gap.
-      if (entry.events.length >= 64) {
-        await sever(sessionID);
-        entry.events.length = 0;
-      }
-      entry.events.push(event);
-      pump();
-    });
-  };
-  const subscription = (async () => {
-    let failures = 0;
-    while (!controller.signal.aborted) {
-      try {
-        for await (const event of ctx.event.subscribe({
-          signal: controller.signal
-        })) {
-          if (controller.signal.aborted) break;
-          const type = event.type;
-          if (!isV2ControlEvent(type)) {
-            switch (type) {
-              case "credential.updated":
-              case "credential.switched":
-              case "integration.updated":
-                quota?.invalidate();
-            }
-            continue;
-          }
-          await receive(event);
-        }
-      } catch (error) {
-        if (!controller.signal.aborted) warn("V2 event subscription interrupted", error);
-      }
-      if (controller.signal.aborted) break;
-      quota?.invalidate(); // Credential notifications might have been missed during the gap.
-      await enqueue(async () => {
-        for (const entry of pending.values()) entry.controller?.abort();
-        pending.clear();
-        lookups.length = 0;
-        metadataCache.clear();
-        directories.clear();
-        metadataEpoch++;
-        connected = false;
-        await sever();
+      entry = {
+        events: [],
+        queued: true
+      };
+      pending.set(sessionID, entry);
+      lookups.push({
+        sessionID,
+        entry
       });
-      // Recover on throw AND EOF; this is subscription backoff, not ledger or
-      // model polling. A new observation epoch never bridges the unknown gap.
-      await new Promise(resolve => {
-        const finish = () => {
-          clearTimeout(timer);
-          controller.signal.removeEventListener("abort", finish);
-          resolve();
-        };
-        const timer = setTimeout(finish, Math.min(1000, 25 * 2 ** Math.min(failures++, 6)));
-        controller.signal.addEventListener("abort", finish, {
-          once: true
-        });
+    } else if (!entry.queued && !entry.controller) {
+      // Retry only on a new lifecycle event, never on a timer or ledger poll.
+      entry.queued = true;
+      lookups.push({
+        sessionID,
+        entry
       });
     }
-  })();
-  return async () => {
-    controller.abort();
-    for (const entry of pending.values()) entry.controller?.abort();
-    try {
-      await quota?.dispose();
-    } finally {
-      await subscription;
+    // If proof stays unavailable under a flood, discard the unproven prefix
+    // rather than dropping just an idle/terminal and bridging an unknown gap.
+    if (entry.events.length >= 64) {
+      await sever(sessionID);
+      entry.events.length = 0;
+    }
+    entry.events.push(event);
+    pump();
+  });
+  return {
+    receive,
+    async close() {
+      controller.abort();
+      for (const entry of pending.values()) entry.controller?.abort();
       await delivery;
-      // Known/scoped admitted events have now released any provable prefix.
-      // Remaining unknown-directory observations cannot safely be written.
       pending.clear();
       lookups.length = 0;
       await Promise.allSettled(requests);
-      backendController.abort();
-      await drainBackend();
+      await hooks.dispose();
       adapter.clear();
     }
   };
