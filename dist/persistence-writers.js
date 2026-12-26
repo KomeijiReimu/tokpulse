@@ -187,7 +187,9 @@ export function createUsageCommitter(history, totals, options = {}) {
   return {
     recover: () => serialize(async () => {
       if (closed) throw new Error("Usage committer is closed");
-      const records = await history.readAll();
+      // Under the writer lease orphan recovery already returns the canonical
+      // history. Consume it in this serialized operation, never across writes.
+      const records = options.recoverHistory ? await options.recoverHistory() : await history.readAll();
       for (const record of records) pending.add(record.messageID);
       // Complete recovery is one reconciliation transaction, not N ledger
       // loads/serializations. Empty startup still initializes/migrates totals.

@@ -111,6 +111,23 @@ test("a per-session observation gap preserves other sessions' live starts and pe
   }, 10, { get: ({ path }: any) => path.id === "local" ? parent : undefined });
 });
 
+test("startup reconciles the merged orphan snapshot without rereading history", async () => {
+  await backendCase(async ({ path, send, restart }) => {
+    await send(completionFact("original", 3, 0, 0, 10));
+    await closeFixture(dirname(path));
+    const [record] = await readRecords(path);
+    await writeFile(join(dirname(path), ".history.jsonl.2147483647.1.test.tmp"), JSON.stringify({ ...record, messageID: "recovered" }) + "\n");
+    const opened = spyOn(fixtureFS, "open");
+    try {
+      await restart();
+      assert.equal(opened.mock.calls.filter(([file]: [unknown]) => file === path).length, 1);
+    } finally { opened.mockRestore(); }
+    assert.equal((await readTotals(path)).sessions.s.tokens.output, 6);
+    await send(completionFact("live", 5, 0, 20, 30));
+    assert.deepEqual((await readRecords(path)).map(({ messageID }) => messageID), ["original", "recovered", "live"]);
+  });
+});
+
 test("a failed recovery reports unconfirmed usage and retries it on control traffic", async () => {
   await backendCase(async ({ send, restart, stats, path }) => {
     await send(completionFact("restore", 7, 0, 0, 10));
@@ -1689,6 +1706,25 @@ test("crash recovery orders by first eligible fact but assigns seq after all raw
     [["y", 30, 100], ["x", 90, 101]]);
 });
 
+test("crash recovery preserves tied work ordering and scope proofs with unique or replayed IDs", async () => {
+  for (const replayed of [false, true]) {
+    const first = crashedWork("start", 5, 1, { eventID: "work-x", sourceSequence: 8 });
+    const { stops } = await recoverCrashedRuns([
+      { ...crashedBusy, seq: 3 },
+      { ...crashedBusy, seq: 4, executionID: "y", eventID: "busy-y" },
+      first,
+      crashedWork("start", 5, 2, { executionID: "y", eventID: replayed ? "work-x" : "work-y", sourceSequence: 7 }),
+      ...(replayed ? [first] : []),
+      crashedWork("end", 20, 5, { eventID: "end-x" }),
+      crashedWork("end", 30, 6, { executionID: "y", eventID: "end-y" }),
+      { ...crashedBusy, sessionID: "hidden", eventID: "hidden-busy", seq: 7 },
+      crashedWork("end", 40, 8, { sessionID: "hidden", eventID: "hidden-work", scope: { version: 1, sourceScope: "magic-session", reasons: [] } }),
+      crashedWork("end", 50, 99, { eventID: "excluded", scope: { version: 1, sourceScope: "magic-message", reasons: [] } }),
+    ]);
+    assert.deepEqual(stops.map(({ executionID, timestamp, seq }) => [executionID, timestamp, seq]), [["y", 30, 100], ["x", 20, 101]]);
+  }
+});
+
 test("crash recovery checks cutoffs and sequence before discarding apparently closed tails", async () => {
   const { stops } = await recoverCrashedRuns([
     { ...crashedBusy, lastObservedAt: 40 },
@@ -1702,6 +1738,14 @@ test("crash recovery checks cutoffs and sequence before discarding apparently cl
     { ...crashedBusy, executionID: "z", state: "stopped", timestamp: 140, instanceEndedAt: 130, seq: 9 },
   ]);
   assert.deepEqual(stops.map(({ executionID, timestamp }) => [executionID, timestamp]), [["x", 40], ["y", 100], ["z", 130]]);
+});
+
+test("crash recovery keeps an earlier cutoff even when a named terminal is replayed last", async () => {
+  const terminal = { ...crashedBusy, state: "completed", timestamp: 100, seq: 3 } as const;
+  const { stops } = await recoverCrashedRuns([
+    terminal, crashedBusy, { ...crashedBusy, state: "retry", timestamp: 20, seq: 2, instanceEndedAt: 40 }, terminal,
+  ]);
+  assert.deepEqual(stops.map(({ timestamp, seq }) => [timestamp, seq]), [[40, 4]]);
 });
 
 test("canonical v2 retry and step failure lifecycle events are recorded", async () => {
@@ -2197,7 +2241,8 @@ test("startup repairs a failed parent append even if totals already reflect the 
   try {
     await backendCase(async ({ path, send, restart, stats }) => {
       const runsPath = join(dirname(path), "runs.jsonl");
-      const settled = () => eventually(async () => stats().metadata.validResponses > 0 && !stats().pendingMetadata);
+      // The last lookup schedules a separate totals flush after its worker retires.
+      const settled = () => eventually(async () => stats().metadata.validResponses > 0 && !stats().pendingMetadata && !stats().pendingSessionMetadata);
       await send(completionFact("seed", 1, 0, 1, 2));
       await settled();
       for (const next of ["B", null]) {

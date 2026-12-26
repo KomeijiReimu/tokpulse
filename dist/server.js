@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { HISTORY_VERSION, normalizeTokenCounts, timeToFirstToken, utf8ByteLength } from "./core.js";
-import { ACTIVITY_VERSION, ActivityFactSet, filterNormalizedActivityEvents, isActiveState, isTerminalState, normalizeActivityEvent, recoveryTimeline } from "./activity.js";
+import { ACTIVITY_VERSION, ActivityFactSet, compareActivityEvents, filterOrderedActivity, filterOwnedActivityEvents, isActiveState, isTerminalState, normalizeActivityEvent, recoveryTimeline } from "./activity.js";
 import { createActivityLedger } from "./runs-storage.js";
 import { cachedContentProgress, coerceCompletionUpdate, createContentMetadataCache, createContentProgress, earliestFirstOutput, isNewerCompletionUpdate, mergeContentProgress, noteStepIdentity, taintContentProgress } from './statistics.js';
 import { createHistoryStorage } from "./storage.js";
@@ -556,14 +556,15 @@ async function openLedgers(input, pluginOptions, closedSources) {
       observations: new Map(),
       invalidExecutions: new Set()
     };
-    const usage = createUsageCommitter(storage, totals);
+    const usage = createUsageCommitter(storage, totals, {
+      recoverHistory: () => recoverHistoryFile(historyPath, lease)
+    });
     committersByStorage.set(storage, usage);
     await migrateDefaultLedgers(baseDirectory, {
       historyPath,
       totalsPath: totals.path,
       runsPath: activity.ledger.path
     });
-    await recoverHistoryFile(historyPath, lease);
     const recovery = await usage.recover().catch(async error => {
       if (!isCorruptTotalsError(error)) throw error;
       await totals.quarantine();
@@ -579,15 +580,26 @@ async function openLedgers(input, pluginOptions, closedSources) {
     const metadata = runtimeContentMetadata(active);
     const persisted = await totals.read().catch(() => undefined);
     const initialProvisionalIDs = persisted && !recovery.pendingCount ? new Set() : undefined;
-    for (const [id, contribution] of Object.entries(persisted?.open ?? {})) {
-      if (contribution.quality === "exact") {
+    const messageScopes = new Map();
+    function restoreMessageScope(id, raw) {
+      const proof = coerceScopeEvidence(raw);
+      if (proof?.sourceScope === "magic-message") messageScopes.set(id, proof);
+    }
+    if (persisted) {
+      for (const [id, proof] of Object.entries(persisted.messageScopes ?? {})) restoreMessageScope(id, proof);
+      for (const [id, contribution] of Object.entries(persisted.open)) {
+        if (contribution.quality === "exact") {
+          completedMessageIDs.add(id);
+          metadata.completed.add(id);
+        } else initialProvisionalIDs?.add(id);
+        if (contribution.excluded) restoreMessageScope(id, contribution.excluded);
+      }
+      for (const id of Object.keys(persisted.settled)) {
         completedMessageIDs.add(id);
         metadata.completed.add(id);
-      } else initialProvisionalIDs?.add(id);
-    }
-    for (const id of Object.keys(persisted?.settled ?? {})) {
-      completedMessageIDs.add(id);
-      metadata.completed.add(id);
+        const contribution = persisted.settled[id];
+        if (contribution !== true && contribution.excluded && !Object.hasOwn(persisted.open, id)) restoreMessageScope(id, contribution.excluded);
+      }
     }
     const parentSessionCache = new Map();
     const source = {
@@ -606,7 +618,7 @@ async function openLedgers(input, pluginOptions, closedSources) {
         maxBatch: 0,
         failures: 0
       },
-      messageScopes: new Map(),
+      messageScopes,
       pendingMessageScopes: new Set(),
       metadataGeneration: new Map(),
       queried: new Map(),
@@ -730,17 +742,6 @@ async function openLedgers(input, pluginOptions, closedSources) {
       }
     };
     sourcesByRuntime.set(active, source);
-    for (const [id, raw] of Object.entries(persisted?.messageScopes ?? {})) {
-      const proof = coerceScopeEvidence(raw);
-      if (proof?.sourceScope === "magic-message") source.messageScopes.set(id, proof);
-    }
-    for (const [id, contribution] of Object.entries({
-      ...persisted?.settled,
-      ...persisted?.open
-    })) {
-      const proof = contribution !== true ? coerceScopeEvidence(contribution.excluded) : undefined;
-      if (proof?.sourceScope === "magic-message") source.messageScopes.set(id, proof);
-    }
     for (const [id, proof] of Object.entries(source.scopes.serialize())) {
       if (proof.parentSessionID) parentSessionCache.set(id, proof.parentSessionID);
     }
@@ -926,9 +927,6 @@ export function resolveHistoryPath(baseDirectory, configuredPath) {
   const path = configuredHistoryPath(configuredPath);
   return path.startsWith("/") ? path : joinPath(baseDirectory, path);
 }
-function recoveryStreamKey(event) {
-  return JSON.stringify([event.sessionID, event.instanceID, event.executionID ?? null]);
-}
 function noteRecordedParent(runtime, event, seen) {
   if (event.kind !== "parent" && event.parentSessionID === undefined) return;
   if (seen && !seen.add(event)) return;
@@ -964,63 +962,124 @@ function recordActivityFlush(runtime, report, acceptedKey) {
   runtime.activityPending = report.pendingCount > 0;
   for (const event of report.committed) noteRecordedParent(runtime, event);
 }
+async function scanRecoveryFacts(ledger) {
+  const facts = [],
+    ids = new Set();
+  const repeated = new Error("Repeated activity ID requires full payload comparison");
+  try {
+    await ledger.scanRaw(event => {
+      if (ids.has(event.eventID)) throw repeated;
+      ids.add(event.eventID);
+      if (event.kind !== "work") {
+        facts.push(event);
+        return;
+      }
+      // Keep every comparison key in delivery order, even on excluded facts:
+      // tied timestamps can compare by sequence within one epoch but not across epochs.
+      const {
+        kind,
+        eventID,
+        sessionID,
+        instanceID,
+        executionID,
+        timestamp,
+        observedAt,
+        seq,
+        sourceSequence,
+        scope,
+        sourceEventID
+      } = event;
+      facts.push({
+        kind,
+        eventID,
+        sessionID,
+        instanceID,
+        executionID,
+        timestamp,
+        observedAt,
+        seq,
+        sourceSequence,
+        scope,
+        sourceEventID
+      });
+    });
+    return {
+      repeated: false,
+      facts
+    };
+  } catch (error) {
+    if (error !== repeated) throw error;
+    // A repeated ID might be a replay or a conflicting payload. Only publish
+    // witnesses from the successful full scan in this case, under the same lease.
+    facts.length = 0;
+    ids.clear();
+    return {
+      repeated: true,
+      facts: await ledger.read({
+        dedupe: false
+      })
+    };
+  }
+}
 
 // Startup and recovery already hold the exclusive lease for this ledger.
 async function initializeActivityRuntime(runtime, closedSources) {
-  const existing = await runtime.ledger.read({
-    dedupe: false
-  });
+  const scan = await scanRecoveryFacts(runtime.ledger);
+  const existing = scan.facts;
   const maxSeqByInstance = new Map();
   const recoveryEventIDs = new Set();
   const finished = new Set();
-  const parentFacts = new ActivityFactSet();
+  const parentFacts = scan.repeated ? new ActivityFactSet() : undefined;
+  const candidates = new Map();
+  // Consecutive work facts usually share a stream. Keep only the last tuple.
+  let previous, previousKey;
+  function streamKey(event) {
+    if (previous && previous.sessionID === event.sessionID && previous.instanceID === event.instanceID && previous.executionID === event.executionID) return previousKey;
+    previous = event;
+    return previousKey = JSON.stringify([event.sessionID, event.instanceID, event.executionID ?? null]);
+  }
   for (const event of existing) {
-    noteRecordedParent(runtime, event, parentFacts);
+    if (event.kind !== "work") noteRecordedParent(runtime, event, parentFacts);
     // The new writer has a fresh instance ID: its local fact keys can never
     // match old ones. Index host identities instead. A synthetic gap/recovery
     // stop has no source ID and does not prove that execution finished.
     if (closedSources && event.kind === "lifecycle" && event.executionID && event.sourceEventID && !isActiveState(event.state)) {
-      finished.add(recoveryStreamKey(event));
+      finished.add(streamKey(event));
     }
     if (event.seq !== undefined) {
       maxSeqByInstance.set(event.instanceID, Math.max(maxSeqByInstance.get(event.instanceID) ?? 0, event.seq));
     }
-    if (event.eventID.startsWith(`${ACTIVITY_EVENT_NAMESPACE}:recovery:`)) {
-      recoveryEventIDs.add(event.eventID);
-    }
+    if (event.eventID.startsWith(`${ACTIVITY_EVENT_NAMESPACE}:recovery:`)) recoveryEventIDs.add(event.eventID);
+    // A named terminal closes the entire execution regardless of delivery
+    // order. Only message exclusions can hide it without hiding the entire
+    // session. Keep ambiguous cutoffs and later active receipts for replay.
+    if (event.kind !== "lifecycle" || event.instanceID === runtime.instanceID || event.scope?.sourceScope === "magic-message") continue;
+    const key = streamKey(event);
+    if (candidates.get(key) === "bounded") continue;
+    if (event.executionID && isTerminalState(event.state) && event.timestamp <= (event.instanceEndedAt ?? Infinity) && event.timestamp <= (event.lastObservedAt ?? Infinity)) {
+      candidates.delete(key);
+    } else if (event.instanceEndedAt !== undefined || event.lastObservedAt !== undefined) candidates.set(key, "bounded");else if (isActiveState(event.state)) candidates.set(key, "active");
   }
-  parentFacts.clear();
+  parentFacts?.clear();
   if (closedSources && finished.size) for (const event of existing) {
-    if (event.sourceEventID && event.executionID && (event.kind === "work" || event.kind === "lifecycle") && finished.has(recoveryStreamKey(event))) {
+    if (event.sourceEventID && event.executionID && (event.kind === "work" || event.kind === "lifecycle") && finished.has(streamKey(event))) {
       const terminal = event.kind === "lifecycle" && !isActiveState(event.state);
       let sources = closedSources.get(event.sessionID);
       if (!sources) closedSources.set(event.sessionID, sources = new Map());
       sources.set(event.sourceEventID, terminal ? "terminal" : "activity");
     }
   }
+  finished.clear();
   runtime.nextSeq = (maxSeqByInstance.get(runtime.instanceID) ?? 0) + 1;
-
-  // Only after indexing raw delivery order may eligibility reorder the ledger.
-  const events = filterNormalizedActivityEvents(existing);
-  const candidates = new Map();
-  for (const event of events) {
-    if (event.kind !== "lifecycle" || event.instanceID === runtime.instanceID) continue;
-    const key = recoveryStreamKey(event);
-    // A named terminal (including a recovery stop at its own cutoff) is
-    // final unless a cutoff can exclude it. A later cutoff adds the key
-    // back; an earlier one leaves the entire decision to the timeline.
-    if (candidates.get(key) === "bounded") continue;
-    if (event.executionID && isTerminalState(event.state) && event.timestamp <= (event.instanceEndedAt ?? Infinity) && event.timestamp <= (event.lastObservedAt ?? Infinity)) {
-      candidates.delete(key);
-    } else if (event.instanceEndedAt !== undefined || event.lastObservedAt !== undefined) candidates.set(key, "bounded");else if (isActiveState(event.state)) candidates.set(key, "active");
-  }
   if (!candidates.size) return;
 
+  // Only after indexing raw delivery order may eligibility reorder the ledger.
+  const events = scan.repeated ? filterOwnedActivityEvents(scan.facts) : filterOrderedActivity(scan.facts.sort(compareActivityEvents));
   // Keep first-fact order (even when work precedes busy) for recovery seqs.
   const streams = new Map();
   for (const event of events) {
     if (event.kind !== "lifecycle" && event.kind !== "work") continue;
-    const key = recoveryStreamKey(event);
+    const key = streamKey(event);
     if (!candidates.has(key)) continue;
     let stream = streams.get(key);
     if (!stream) streams.set(key, stream = {
@@ -1028,6 +1087,7 @@ async function initializeActivityRuntime(runtime, closedSources) {
     });
     if (event.kind === "lifecycle") stream.lifecycle.push(event);else stream.lastWork = event.timestamp;
   }
+  events.length = 0;
   const recovery = [];
   for (const {
     lifecycle,

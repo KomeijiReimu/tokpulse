@@ -142,9 +142,9 @@ async function readActivityRange(file, position, length, buffer = Buffer.allocUn
   }
   return length === buffer.length ? buffer : buffer.subarray(0, length);
 }
-async function scanActivity(file, size, options, previous, archive) {
+async function scanActivity(file, size, options, previous, sink) {
   let lineStart = previous?.lineStart ?? 0;
-  const parser = activityParser(options, lineStart === 0, archive);
+  const parser = activityParser(options, lineStart === 0, sink);
   const chunk = Buffer.allocUnsafe(Math.min(ACTIVITY_CHUNK_BYTES, size - lineStart));
   const carry = [];
   // Copy only the two windows of the captured prefix, never retaining a chunk in the cursor.
@@ -220,11 +220,11 @@ export function parseActivityJsonl(content, options = {}) {
   parser.add(content);
   return parser.finish();
 }
-function activityParser(options, initial, archive) {
+function activityParser(options, initial, sink) {
   const events = [];
   // The TUI deduplicates across all files before projection. Never construct
   // a second full in-memory index while staging its private snapshot.
-  const seen = archive || options.dedupe === false ? undefined : new ActivityFactSet();
+  const seen = sink || options.dedupe === false ? undefined : new ActivityFactSet();
   // Share repeated stream IDs only within this read, never event IDs or mutable scope evidence.
   const ids = new Map();
   function intern(id) {
@@ -256,7 +256,7 @@ function activityParser(options, initial, archive) {
       if (event.parentSessionID) event.parentSessionID = intern(event.parentSessionID);
       if (event.executionID) event.executionID = intern(event.executionID);
       if (event.kind === "work" && event.stepID) event.stepID = intern(event.stepID);
-      if (archive) archive.push(event);else events.push(event);
+      if (sink) sink.push(event);else events.push(event);
     }
   }
   function finish() {
@@ -276,6 +276,9 @@ export function serializeActivityJsonl(events) {
   return `${normalized.map(event => JSON.stringify(event)).join("\n")}\n`;
 }
 export async function readActivityFile(path, options = {}) {
+  return readActivitySnapshot(path, options);
+}
+async function readActivitySnapshot(path, options, sink) {
   let file;
   try {
     file = await openLedgerReader(path);
@@ -287,7 +290,7 @@ export async function readActivityFile(path, options = {}) {
     const size = activitySize(await file.stat({
       bigint: true
     }));
-    return (await scanActivity(file, size, options)).events;
+    return (await scanActivity(file, size, options, undefined, sink)).events;
   } finally {
     await file.close();
   }
@@ -354,6 +357,15 @@ export class ActivityLedger {
   }
   read(options = {}) {
     return enqueuePath(this.path, () => readActivityFile(this.path, options));
+  }
+
+  /** @internal Stage normalized receipts in file order; publish only when the scan succeeds. */
+  scanRaw(visit) {
+    return enqueuePath(this.path, async () => {
+      await readActivitySnapshot(this.path, {}, {
+        push: visit
+      });
+    });
   }
   async replay(options = {}) {
     return replayActivity(await this.read(), options);

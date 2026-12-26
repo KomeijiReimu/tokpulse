@@ -13,9 +13,12 @@ import {
   ACTIVITY_VERSION,
   ActivityEvent,
   ActivityFactSet,
+  type ActivityOrderFact,
   LifecycleActivityEvent,
   LifecycleState,
-  filterNormalizedActivityEvents,
+  compareActivityEvents,
+  filterOrderedActivity,
+  filterOwnedActivityEvents,
   isActiveState,
   isTerminalState,
   normalizeActivityEvent,
@@ -594,10 +597,9 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
     rawTimestamps: new Map(),
     sessionEpochs: new Map(), observations: new Map(), invalidExecutions: new Set(),
   };
-  const usage = createUsageCommitter(storage, totals);
+  const usage = createUsageCommitter(storage, totals, { recoverHistory: () => recoverHistoryFile(historyPath, lease) });
   committersByStorage.set(storage, usage);
   await migrateDefaultLedgers(baseDirectory, { historyPath, totalsPath: totals.path, runsPath: activity.ledger.path });
-  await recoverHistoryFile(historyPath, lease);
   const recovery = await usage.recover().catch(async (error) => {
     if (!isCorruptTotalsError(error)) throw error;
     await totals.quarantine(); return usage.recover();
@@ -612,11 +614,24 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
   const metadata = runtimeContentMetadata(active);
   const persisted = await totals.read().catch(() => undefined);
   const initialProvisionalIDs = persisted && !recovery.pendingCount ? new Set<string>() : undefined;
-  for (const [id, contribution] of Object.entries(persisted?.open ?? {})) {
-    if (contribution.quality === "exact") { completedMessageIDs.add(id); metadata.completed.add(id); }
-    else initialProvisionalIDs?.add(id);
+  const messageScopes = new Map<string, CompactScopeEvidence>();
+  function restoreMessageScope(id: string, raw: CompactScopeEvidence) {
+    const proof = coerceScopeEvidence(raw);
+    if (proof?.sourceScope === "magic-message") messageScopes.set(id, proof);
   }
-  for (const id of Object.keys(persisted?.settled ?? {})) { completedMessageIDs.add(id); metadata.completed.add(id); }
+  if (persisted) {
+    for (const [id, proof] of Object.entries(persisted.messageScopes ?? {})) restoreMessageScope(id, proof);
+    for (const [id, contribution] of Object.entries(persisted.open)) {
+      if (contribution.quality === "exact") { completedMessageIDs.add(id); metadata.completed.add(id); }
+      else initialProvisionalIDs?.add(id);
+      if (contribution.excluded) restoreMessageScope(id, contribution.excluded);
+    }
+    for (const id of Object.keys(persisted.settled)) {
+      completedMessageIDs.add(id); metadata.completed.add(id);
+      const contribution = persisted.settled[id];
+      if (contribution !== true && contribution.excluded && !Object.hasOwn(persisted.open, id)) restoreMessageScope(id, contribution.excluded);
+    }
+  }
   const parentSessionCache = new Map<string, string | undefined>();
   const source: SourceRuntime = {
     initialProvisionalIDs,
@@ -626,7 +641,7 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
     scopeDirty: new Set(), persistedAgents: new Map(Object.entries(persisted?.sessionAgents ?? {}).map(([id, agents]) => [id, new Set(agents)])),
     pendingSessionMetadata: new Map(), metadataPaused: false,
     metadataProjection: { peakPending: 0, batches: 0, maxBatch: 0, failures: 0 },
-    messageScopes: new Map(), pendingMessageScopes: new Set(), metadataGeneration: new Map(), queried: new Map(), outstanding: new Set(),
+    messageScopes, pendingMessageScopes: new Set(), metadataGeneration: new Map(), queried: new Map(), outstanding: new Set(),
     jobs: [], workers: 0, epochs: new Map(), responses: new Map(), responseExecutions: new Map(), pendingPersistence: new Map(), pendingBytes: 0,
     queryStats: { admitted: 0, settled: 0, validResponses: 0, unknownResponses: 0, skipped: 0, rejected: 0, peakQueued: 0,
       bootstrapTotal: 0, bootstrapVisited: 0, bootstrapAdmitted: 0, bootstrapSkipped: 0 },
@@ -710,14 +725,6 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
     },
   };
   sourcesByRuntime.set(active, source);
-  for (const [id, raw] of Object.entries(persisted?.messageScopes ?? {})) {
-    const proof = coerceScopeEvidence(raw);
-    if (proof?.sourceScope === "magic-message") source.messageScopes.set(id, proof);
-  }
-  for (const [id, contribution] of Object.entries({ ...persisted?.settled, ...persisted?.open })) {
-    const proof = contribution !== true ? coerceScopeEvidence(contribution.excluded) : undefined;
-    if (proof?.sourceScope === "magic-message") source.messageScopes.set(id, proof);
-  }
   for (const [id, proof] of Object.entries(source.scopes.serialize())) {
     if (proof.parentSessionID) parentSessionCache.set(id, proof.parentSessionID);
   }
@@ -881,10 +888,6 @@ export function resolveHistoryPath(baseDirectory: string, configuredPath?: strin
   return path.startsWith("/") ? path : joinPath(baseDirectory, path);
 }
 
-function recoveryStreamKey(event: ActivityEvent): string {
-  return JSON.stringify([event.sessionID, event.instanceID, event.executionID ?? null]);
-}
-
 function noteRecordedParent(runtime: ActivityRuntime, event: ActivityEvent, seen?: ActivityFactSet): void {
   if (event.kind !== "parent" && event.parentSessionID === undefined) return;
   if (seen && !seen.add(event)) return;
@@ -918,20 +921,55 @@ function recordActivityFlush(runtime: ActivityRuntime, report: ActivityFlushRepo
   for (const event of report.committed) noteRecordedParent(runtime, event);
 }
 
+type RecoveryFact = Exclude<ActivityEvent, { kind: "work" }> | (ActivityOrderFact & { kind: "work"; sourceEventID?: string; eventID: string });
+
+async function scanRecoveryFacts(ledger: ActivityLedger) {
+  const facts: RecoveryFact[] = [], ids = new Set<string>();
+  const repeated = new Error("Repeated activity ID requires full payload comparison");
+  try {
+    await ledger.scanRaw((event) => {
+      if (ids.has(event.eventID)) throw repeated;
+      ids.add(event.eventID);
+      if (event.kind !== "work") { facts.push(event); return; }
+      // Keep every comparison key in delivery order, even on excluded facts:
+      // tied timestamps can compare by sequence within one epoch but not across epochs.
+      const { kind, eventID, sessionID, instanceID, executionID, timestamp, observedAt, seq, sourceSequence, scope, sourceEventID } = event;
+      facts.push({ kind, eventID, sessionID, instanceID, executionID, timestamp, observedAt, seq, sourceSequence, scope, sourceEventID });
+    });
+    return { repeated: false, facts } as const;
+  } catch (error) {
+    if (error !== repeated) throw error;
+    // A repeated ID might be a replay or a conflicting payload. Only publish
+    // witnesses from the successful full scan in this case, under the same lease.
+    facts.length = 0; ids.clear();
+    return { repeated: true, facts: await ledger.read({ dedupe: false }) } as const;
+  }
+}
+
 // Startup and recovery already hold the exclusive lease for this ledger.
 async function initializeActivityRuntime(runtime: ActivityRuntime, closedSources?: ClosedSources): Promise<void> {
-  const existing = await runtime.ledger.read({ dedupe: false });
+  const scan = await scanRecoveryFacts(runtime.ledger);
+  const existing = scan.facts;
   const maxSeqByInstance = new Map<string, number>();
   const recoveryEventIDs = new Set<string>();
   const finished = new Set<string>();
-  const parentFacts = new ActivityFactSet();
+  const parentFacts = scan.repeated ? new ActivityFactSet() : undefined;
+  const candidates = new Map<string, "active" | "bounded">();
+  // Consecutive work facts usually share a stream. Keep only the last tuple.
+  let previous: RecoveryFact | undefined, previousKey: string;
+  function streamKey(event: RecoveryFact): string {
+    if (previous && previous.sessionID === event.sessionID && previous.instanceID === event.instanceID
+      && previous.executionID === event.executionID) return previousKey;
+    previous = event;
+    return previousKey = JSON.stringify([event.sessionID, event.instanceID, event.executionID ?? null]);
+  }
   for (const event of existing) {
-    noteRecordedParent(runtime, event, parentFacts);
+    if (event.kind !== "work") noteRecordedParent(runtime, event, parentFacts);
     // The new writer has a fresh instance ID: its local fact keys can never
     // match old ones. Index host identities instead. A synthetic gap/recovery
     // stop has no source ID and does not prove that execution finished.
     if (closedSources && event.kind === "lifecycle" && event.executionID && event.sourceEventID && !isActiveState(event.state)) {
-      finished.add(recoveryStreamKey(event));
+      finished.add(streamKey(event));
     }
     if (event.seq !== undefined) {
       maxSeqByInstance.set(
@@ -939,31 +977,12 @@ async function initializeActivityRuntime(runtime: ActivityRuntime, closedSources
         Math.max(maxSeqByInstance.get(event.instanceID) ?? 0, event.seq),
       );
     }
-    if (event.eventID.startsWith(`${ACTIVITY_EVENT_NAMESPACE}:recovery:`)) {
-      recoveryEventIDs.add(event.eventID);
-    }
-  }
-  parentFacts.clear();
-  if (closedSources && finished.size) for (const event of existing) {
-    if (event.sourceEventID && event.executionID && (event.kind === "work" || event.kind === "lifecycle")
-      && finished.has(recoveryStreamKey(event))) {
-      const terminal = event.kind === "lifecycle" && !isActiveState(event.state);
-      let sources = closedSources.get(event.sessionID);
-      if (!sources) closedSources.set(event.sessionID, sources = new Map());
-      sources.set(event.sourceEventID, terminal ? "terminal" : "activity");
-    }
-  }
-  runtime.nextSeq = (maxSeqByInstance.get(runtime.instanceID) ?? 0) + 1;
-
-  // Only after indexing raw delivery order may eligibility reorder the ledger.
-  const events = filterNormalizedActivityEvents(existing);
-  const candidates = new Map<string, "active" | "bounded">();
-  for (const event of events) {
-    if (event.kind !== "lifecycle" || event.instanceID === runtime.instanceID) continue;
-    const key = recoveryStreamKey(event);
-    // A named terminal (including a recovery stop at its own cutoff) is
-    // final unless a cutoff can exclude it. A later cutoff adds the key
-    // back; an earlier one leaves the entire decision to the timeline.
+    if (event.eventID.startsWith(`${ACTIVITY_EVENT_NAMESPACE}:recovery:`)) recoveryEventIDs.add(event.eventID);
+    // A named terminal closes the entire execution regardless of delivery
+    // order. Only message exclusions can hide it without hiding the entire
+    // session. Keep ambiguous cutoffs and later active receipts for replay.
+    if (event.kind !== "lifecycle" || event.instanceID === runtime.instanceID || event.scope?.sourceScope === "magic-message") continue;
+    const key = streamKey(event);
     if (candidates.get(key) === "bounded") continue;
     if (event.executionID && isTerminalState(event.state)
       && event.timestamp <= (event.instanceEndedAt ?? Infinity) && event.timestamp <= (event.lastObservedAt ?? Infinity)) {
@@ -971,19 +990,34 @@ async function initializeActivityRuntime(runtime: ActivityRuntime, closedSources
     } else if (event.instanceEndedAt !== undefined || event.lastObservedAt !== undefined) candidates.set(key, "bounded");
     else if (isActiveState(event.state)) candidates.set(key, "active");
   }
+  parentFacts?.clear();
+  if (closedSources && finished.size) for (const event of existing) {
+    if (event.sourceEventID && event.executionID && (event.kind === "work" || event.kind === "lifecycle")
+      && finished.has(streamKey(event))) {
+      const terminal = event.kind === "lifecycle" && !isActiveState(event.state);
+      let sources = closedSources.get(event.sessionID);
+      if (!sources) closedSources.set(event.sessionID, sources = new Map());
+      sources.set(event.sourceEventID, terminal ? "terminal" : "activity");
+    }
+  }
+  finished.clear();
+  runtime.nextSeq = (maxSeqByInstance.get(runtime.instanceID) ?? 0) + 1;
   if (!candidates.size) return;
 
+  // Only after indexing raw delivery order may eligibility reorder the ledger.
+  const events = scan.repeated ? filterOwnedActivityEvents(scan.facts) : filterOrderedActivity(scan.facts.sort(compareActivityEvents));
   // Keep first-fact order (even when work precedes busy) for recovery seqs.
   const streams = new Map<string, { lifecycle: LifecycleActivityEvent[]; lastWork?: number }>();
   for (const event of events) {
     if (event.kind !== "lifecycle" && event.kind !== "work") continue;
-    const key = recoveryStreamKey(event);
+    const key = streamKey(event);
     if (!candidates.has(key)) continue;
     let stream = streams.get(key);
     if (!stream) streams.set(key, stream = { lifecycle: [] });
     if (event.kind === "lifecycle") stream.lifecycle.push(event);
     else stream.lastWork = event.timestamp;
   }
+  events.length = 0;
 
   const recovery: LifecycleActivityEvent[] = [];
   for (const { lifecycle, lastWork } of streams.values()) {
