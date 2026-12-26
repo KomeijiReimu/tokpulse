@@ -6,6 +6,8 @@ import { dirname, join } from "node:path";
 import type { PluginInput } from "@opencode-ai/plugin";
 import { server as createServer } from "../src/server.js";
 import { ActivityLedger } from "../src/runs-storage.js";
+import { createRuntimeStore } from "../src/tui.js";
+import { tuiReadModel } from "../src/tui-read-model.js";
 import { createTotalsStorage, getExcludedMessageIDs, projectTotalsMeasurementScope } from "../src/totals-storage.js";
 import { filterHistoryRecords } from "../src/storage.js";
 import { replayActivity, type ActivityEventInput, type WorkActivityEventInput } from "../src/activity.js";
@@ -1471,6 +1473,69 @@ test("duplicate lifecycle delivery is stable while conflicting facts remain", as
   }
 });
 
+test("same-control retries flush pending activity without re-enqueuing or consuming sequence numbers", async () => {
+  let blocked = true;
+  const append = ActivityLedger.prototype.append;
+  const failure = spyOn(ActivityLedger.prototype, "append").mockImplementation(function (this: ActivityLedger, event: ActivityEventInput) {
+    if (blocked) throw Object.assign(new Error("runs EIO"), { code: "EIO" });
+    return append.call(this, event);
+  });
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await backendCase(async ({ path, send, stats }) => {
+      const runs = join(dirname(path), "runs.jsonl");
+      const busy = { type: "session.status", id: "start", timestamp: 10, executionID: "x",
+        properties: { sessionID: "s", status: "busy", parentSessionID: "root" } };
+      await send(busy);
+      await send(busy);
+      assert.deepEqual(await readRunEvents(runs), []);
+      assert.equal(stats().compactActivityIdentities, 2, "accepted parent and busy are owned by the writer");
+      blocked = false;
+      await send(busy);
+      assert.deepEqual((await readRunEvents(runs)).map((fact) => [fact.kind, fact.seq]), [["parent", 1], ["lifecycle", 2]]);
+      await send(busy);
+
+      const work = { type: "pulse.activity", id: "step", properties: { fact: crashedWork("start", 20, 1) } };
+      blocked = true;
+      await send(work);
+      await send(work);
+      assert.equal((await readRunEvents(runs)).length, 2);
+      blocked = false;
+      await send(work);
+      assert.equal((await readRunEvents(runs)).length, 3);
+      await send(work);
+      await send({ ...busy, lastObservedAt: 30 });
+      await send({ ...busy, lastObservedAt: 30 });
+      assert.deepEqual((await readRunEvents(runs)).map((fact) => [fact.kind, fact.seq, fact.lastObservedAt]), [
+        ["parent", 1, undefined], ["lifecycle", 2, undefined], ["work", 3, undefined],
+        ["parent", 4, 30], ["lifecycle", 5, 30],
+      ]);
+      assert.equal(stats().compactActivityIdentities, 5);
+    });
+  } finally { failure.mockRestore(); warning.mockRestore(); }
+});
+
+test("a global gap releases accepted identities while a session gap preserves peer deduplication", async () => {
+  await backendCase(async ({ path, send, stats }) => {
+    const busy = (sessionID: string) => ({ type: "session.status", id: sessionID, timestamp: 10,
+      properties: { sessionID, status: "busy" } });
+    await send(busy("a"));
+    await send(busy("b"));
+    await send({ type: "pulse.observation.gap", sessionID: "a" });
+    await send(busy("a"));
+    await send(busy("b"));
+    assert.equal(stats().compactActivityIdentities, 3);
+    await send({ type: "pulse.observation.gap" });
+    assert.equal(stats().compactActivityIdentities, 0);
+    await send(busy("b"));
+    assert.equal(stats().compactActivityIdentities, 1);
+    const starts = (await readRunEvents(join(dirname(path), "runs.jsonl"))).filter((fact) => fact.state === "busy");
+    assert.deepEqual(starts.map((fact) => [fact.sessionID, fact.seq]), [["a", 1], ["b", 2], ["a", 4], ["b", 1]]);
+    assert.notEqual(starts[0].instanceID, starts[2].instanceID);
+    assert.notEqual(starts[1].instanceID, starts[3].instanceID);
+  });
+});
+
 test("initializing a new instance recovers old open activity at its last event", async () => {
   const directory = await mkdtemp(join(tmpdir(), "oc-tps-server-"));
   const historyPath = join(directory, "history.jsonl");
@@ -1606,6 +1671,37 @@ test("crash recovery honors explicit cutoffs and maintenance filtering", async (
     [["mixed", "x", 110], ["s", "x", 60], ["s", "y", 150]]);
   assert.equal(replay.rootActiveMilliseconds.s, 80);
   assert.equal(replay.rootActiveMilliseconds.mixed, 10);
+});
+
+test("crash recovery orders by first eligible fact but assigns seq after all raw facts", async () => {
+  const scope: ActivityEventInput["scope"] = { version: 1, sourceScope: "magic-message", reasons: [] };
+  const { stops } = await recoverCrashedRuns([
+    crashedBusy,
+    crashedWork("end", 90, 4),
+    { ...crashedBusy, executionID: "y", timestamp: 30, seq: 3 },
+    crashedWork("start", 5, 2, { executionID: "y" }),
+    { ...crashedBusy, sessionID: "child", parentSessionID: "hidden", seq: 5 },
+    { ...crashedBusy, sessionID: "hidden", timestamp: 50, seq: 6, scope: { version: 1, sourceScope: "magic-session", reasons: [] } },
+    { ...crashedBusy, state: "completed", timestamp: 110, seq: 7, scope },
+    crashedWork("end", 120, 99, { scope }),
+  ]);
+  assert.deepEqual(stops.map(({ executionID, timestamp, seq }) => [executionID, timestamp, seq]),
+    [["y", 30, 100], ["x", 90, 101]]);
+});
+
+test("crash recovery checks cutoffs and sequence before discarding apparently closed tails", async () => {
+  const { stops } = await recoverCrashedRuns([
+    { ...crashedBusy, lastObservedAt: 40 },
+    { ...crashedBusy, state: "completed", timestamp: 50, seq: 2 },
+    { ...crashedBusy, executionID: "y", state: "idle", timestamp: 100, seq: 3 },
+    { ...crashedBusy, executionID: "y", timestamp: 60, seq: 4 },
+    { ...crashedBusy, executionID: "done", timestamp: 70, seq: 5 },
+    { ...crashedBusy, executionID: "done", state: "completed", timestamp: 80, seq: 6 },
+    crashedWork("end", 150, 7, { executionID: "done" }),
+    { ...crashedBusy, executionID: "z", timestamp: 110, seq: 8 },
+    { ...crashedBusy, executionID: "z", state: "stopped", timestamp: 140, instanceEndedAt: 130, seq: 9 },
+  ]);
+  assert.deepEqual(stops.map(({ executionID, timestamp }) => [executionID, timestamp]), [["x", 40], ["y", 100], ["z", 130]]);
 });
 
 test("canonical v2 retry and step failure lifecycle events are recorded", async () => {
@@ -2026,6 +2122,104 @@ test("clipped history keeps both fixer and oracle on the same session", async ()
     assert.equal(ledger.sessions.s.responseCount, 2);
     assert.equal(ledger.settled.old.tokens.output, 4);
   }, 1);
+});
+
+async function checkParentWitnesses(runsPath: string, expected: string | null) {
+  const facts = await new ActivityLedger(runsPath).read({ dedupe: false });
+  const store = createRuntimeStore(1, 0);
+  try {
+    tuiReadModel(store).canonicalParents(facts, true, runsPath);
+    assert.equal(store.sessionParents.get("s"), expected);
+    assert.equal(replayActivity(facts).parentBySessionID.get("s"), expected ?? undefined);
+    return facts.map((fact) => fact.parentSessionID);
+  } finally { store.disposeSignals(); }
+}
+
+test("startup parent refreshes skip only the canonical edge, not explicit changes or unbinds", async () => {
+  let parentID: string | null | undefined;
+  await backendCase(async ({ path, send, restart, stats }) => {
+    await send(completionFact("seed", 1, 0, 1, 2));
+    const runsPath = join(dirname(path), "runs.jsonl");
+    const refresh = async (next: string | null) => {
+      parentID = next;
+      await restart();
+      await eventually(async () => stats().metadata.validResponses > 0 && !stats().pendingMetadata);
+      return checkParentWitnesses(runsPath, next);
+    };
+    assert.deepEqual(await refresh("A"), ["A"]);
+    assert.deepEqual(await refresh("A"), ["A"]);
+    await send({ type: "session.updated", eventID: "explicit", sourceSequence: 7,
+      properties: { info: { id: "s", parentID: "A" } } });
+    const explicit = (await readRunEvents(runsPath)).at(-1);
+    assert.deepEqual([explicit.sourceEventID, explicit.sourceSequence, explicit.seq], ["explicit", 7, 1]);
+    assert.deepEqual(await refresh("B"), ["A", "A", "B"]);
+    // Late A changes the TUI's witness but not replay. Repair once.
+    await send({ type: "session.updated", timestamp: 10, properties: { info: { id: "s", parentID: "A" } } });
+    const repaired = ["A", "A", "B", "A", "B"];
+    assert.deepEqual(await refresh("B"), repaired);
+    assert.deepEqual(await refresh("B"), repaired);
+    assert.deepEqual(await refresh(null), [...repaired, undefined]);
+    // Even if totals already know the root, a late receipt can rebind the TUI.
+    await closeFixture(dirname(path));
+    await new ActivityLedger(runsPath).append({ kind: "parent", sessionID: "s", parentSessionID: "A", timestamp: 11 });
+    const rooted = [...repaired, undefined, "A", undefined];
+    assert.deepEqual(await refresh(null), rooted);
+    assert.deepEqual(await refresh(null), rooted);
+    assert.deepEqual(await refresh("A"), [...rooted, "A"]);
+  }, 1000, { get: ({ path: { id } }: any) => ({ data: { id, parentID: id === "s" ? parentID : undefined } }) });
+});
+
+test("startup parent evidence ignores duplicate receipts and preserves durable order across collectors", async () => {
+  await backendCase(async ({ path, send, restart, stats }) => {
+    await send(completionFact("seed", 1, 0, 1, 2));
+    await closeFixture(dirname(path));
+    const runsPath = join(dirname(path), "runs.jsonl");
+    const a = { kind: "parent", sessionID: "s", parentSessionID: "A", timestamp: 10, eventID: "shared", instanceID: "old" };
+    const seed = [a, { ...a, parentSessionID: "B", timestamp: 50, sourceSequence: 20 },
+      { ...a, parentSessionID: "B", timestamp: 60 },
+      { ...a, parentSessionID: "C", timestamp: 15, sourceSequence: 19, instanceID: "next" }, a];
+    await writeFile(runsPath, seed.map((fact) => JSON.stringify(fact)).join("\n") + "\n");
+    await restart();
+    await eventually(async () => stats().metadata.validResponses > 0 && !stats().pendingMetadata);
+    assert.deepEqual(await checkParentWitnesses(runsPath, "B"), ["A", "B", "B", "C", "A"]);
+  }, 1000, { get: ({ path: { id } }: any) => ({ data: { id, parentID: id === "s" ? "B" : undefined } }) });
+});
+
+test("startup repairs a failed parent append even if totals already reflect the lookup", async () => {
+  let parentID: string | null = "A";
+  let blocked = false;
+  const append = ActivityLedger.prototype.append;
+  const failure = spyOn(ActivityLedger.prototype, "append").mockImplementation(function (this: ActivityLedger, event: ActivityEventInput) {
+    if (blocked && event.kind === "parent") throw new Error("runs EIO");
+    return append.call(this, event);
+  });
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await backendCase(async ({ path, send, restart, stats }) => {
+      const runsPath = join(dirname(path), "runs.jsonl");
+      const settled = () => eventually(async () => stats().metadata.validResponses > 0 && !stats().pendingMetadata);
+      await send(completionFact("seed", 1, 0, 1, 2));
+      await settled();
+      for (const next of ["B", null]) {
+        const before = await readRunEvents(runsPath);
+        parentID = next;
+        blocked = true;
+        await restart();
+        await settled();
+        assert.deepEqual(await readRunEvents(runsPath), before);
+        assert.equal((await readTotals(path)).sessionScopes?.s?.parentSessionID ?? null, next);
+        // Keep the failed writer blocked through shutdown, then let the
+        // next writer see the mismatch between totals and the runs ledger.
+        await closeFixture(dirname(path));
+        blocked = false;
+        await restart();
+        await settled();
+        const repaired = await readRunEvents(runsPath);
+        assert.equal(repaired.length, before.length + 1);
+        assert.equal(repaired.at(-1).parentSessionID ?? null, next);
+      }
+    }, 1000, { get: ({ path: { id } }: any) => ({ data: { id, parentID: id === "s" ? parentID : undefined } }) });
+  } finally { failure.mockRestore(); warning.mockRestore(); }
 });
 
 test("startup session lookup backfills a stored name without recounting usage", async () => {

@@ -12,11 +12,14 @@ import {
 import {
   ACTIVITY_VERSION,
   ActivityEvent,
+  ActivityFactSet,
   LifecycleActivityEvent,
   LifecycleState,
+  filterNormalizedActivityEvents,
   isActiveState,
+  isTerminalState,
   normalizeActivityEvent,
-  replayActivity,
+  recoveryTimeline,
 } from "./activity.js";
 import { ActivityLedger, createActivityLedger } from "./runs-storage.js";
 import { type CompletionUpdate, type ContentMetadataCache, type ContentProgress, type MeasuredHistoryRecord, cachedContentProgress, coerceCompletionUpdate, createContentMetadataCache, createContentProgress, earliestFirstOutput, isNewerCompletionUpdate, mergeContentProgress, noteStepIdentity, taintContentProgress } from './statistics.js';
@@ -30,7 +33,7 @@ import { createScopeRegistry, coerceScopeEvidence, mergeScopeEvidence, type Scop
 import { createV2EventAdapter, isContentOnlyEvent, readV2Idle, type V2ServerContext } from "./v2-server.js";
 import { attachRecorder, warn, type RecordingContext } from "./v2-lifecycle.js";
 import { prepareLedgerPaths, acquireWriterLease, recoverHistoryFile, createReliableActivityWriter, createUsageCommitter,
-  type ReliableActivityWriter, type UsageCommitter } from "./persistence.js";
+  type ActivityFlushReport, type ReliableActivityWriter, type UsageCommitter } from "./persistence.js";
 
 export interface ServerOptions {
   historyPath?: string;
@@ -65,13 +68,21 @@ interface AnyRecord {
   [key: string]: any;
 }
 
+interface RecordedParent {
+  timestamp: number;
+  replay: string | null | undefined;
+  canonical: string | null;
+  sourceSequence?: number;
+}
+
 interface ActivityRuntime {
   ledger: ActivityLedger;
   writer: ReliableActivityWriter;
   instanceID: string;
   nextSeq: number;
-  assignments: Map<string, ActivityEvent>;
-  writtenFacts: Set<string>;
+  acceptedAssignments: Set<string>;
+  recordedParents: Map<string, RecordedParent>;
+  activityPending: boolean;
   rawTimestamps: Map<string, number>;
   sessionEpochs: Map<string, string>;
   observations: Map<string, ActivityEvent>;
@@ -556,7 +567,7 @@ export function recordPartMetadata(active: Map<string, ActiveState>, properties:
 
 export const server: Plugin = openLedgers;
 
-type ClosedSources = Map<string, "activity" | "terminal">;
+type ClosedSources = Map<string, Map<string, "activity" | "terminal">>;
 
 async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, closedSources?: ClosedSources) {
   const shutdown = new AbortController();
@@ -578,8 +589,8 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
     ledger, writer: createReliableActivityWriter(ledger, { lease }),
     instanceID: randomUUID(),
     nextSeq: 1,
-    assignments: new Map(),
-    writtenFacts: new Set(),
+    acceptedAssignments: new Set(),
+    recordedParents: new Map(), activityPending: false,
     rawTimestamps: new Map(),
     sessionEpochs: new Map(), observations: new Map(), invalidExecutions: new Set(),
   };
@@ -662,12 +673,21 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
           const sessionAgent = normalizeAgentName(session.agent);
           await source.enqueue(async () => {
             if ((source.metadataGeneration.get(sessionID) ?? 0) !== generation) return;
-            const { parentSessionID: parent } = source.scopes.observeSessionMetadata(sessionID, session);
+            const proof = source.scopes.observeSessionMetadata(sessionID, session);
+            const recorded = activity.recordedParents.get(sessionID);
+            // A failed runs append can leave totals ahead of this file. An
+            // explicit root lookup must still retract a surviving runs edge.
+            const parent = proof.parentSessionID ?? (session.parentID === null || session.parentSessionID === null ? null : undefined);
+            const confirmed = recorded && recorded.replay === parent && recorded.canonical === parent;
             discardExcludedPersistence(source);
-            if (parent || (parent === null && parentSessionCache.has(sessionID))) {
+            if (parent || (parent === null && (parentSessionCache.has(sessionID) || recorded && !confirmed))) {
               if (parent) parentSessionCache.set(sessionID, parent);
               else parentSessionCache.delete(sessionID);
-              await safeRecordParentFact(activity, "session.metadata.resolved", sessionID, parent, arrivedAt, {}, {});
+              // Suppress only this synthetic refresh, before assigning a seq.
+              // Explicit observations and queued, unconfirmed changes still win.
+              if (activity.activityPending || !confirmed) {
+                await safeRecordParentFact(activity, "session.metadata.resolved", sessionID, parent, arrivedAt, {}, {});
+              }
               if (parent) source.requestMetadata(parent, true, true);
               // Late ancestry is a separate canonical fact in sessionScopes
               // and runs. Do not forge a newer completion to rewrite history.
@@ -766,9 +786,10 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
           return;
         }
         const controlID = typeof incoming?.sourceEventID === "string" ? incoming.sourceEventID : incoming?.id;
-        if (!controlID || controlID !== source.lastControlID) {
+        const newControl = !controlID || controlID !== source.lastControlID;
+        if (newControl || activity.activityPending) {
           const report = await activity.writer.flush();
-          for (const committed of report.committed) activity.writtenFacts.add(activityFactKey(committed));
+          recordActivityFlush(activity, report);
           if (report.degraded && report.pendingCount === 0) {
             // A budget rejection permanently poisons that writer's admission.
             // Drain the accepted prefix, then replace BOTH writer and epoch.
@@ -778,6 +799,8 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
             (input as AnyRecord).onActivityGap?.();
             warn("activity collection resumed in a new observation epoch");
           }
+        }
+        if (newControl) {
           await persistScopeRegistry(source, totals);
           try { await retryPendingPersistence(source, storage, totals, undefined); }
           catch (error) { warn("usage retry remains degraded", error); }
@@ -841,7 +864,7 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
     pendingSessionMetadata: source.pendingSessionMetadata.size,
     metadataProjection: { ...source.metadataProjection },
     pendingTools: source.tools.size,
-    compactActivityIdentities: activity.writtenFacts.size, pendingMetadata: source.jobs.length + source.workers,
+    compactActivityIdentities: activity.acceptedAssignments.size, pendingMetadata: source.jobs.length + source.workers,
     metadata: { ...source.queryStats, queued: source.jobs.length, workers: source.workers } }) };
   } catch (error) { shutdown.abort(); await lease.release(); throw error; }
 }
@@ -858,18 +881,57 @@ export function resolveHistoryPath(baseDirectory: string, configuredPath?: strin
   return path.startsWith("/") ? path : joinPath(baseDirectory, path);
 }
 
+function recoveryStreamKey(event: ActivityEvent): string {
+  return JSON.stringify([event.sessionID, event.instanceID, event.executionID ?? null]);
+}
+
+function noteRecordedParent(runtime: ActivityRuntime, event: ActivityEvent, seen?: ActivityFactSet): void {
+  if (event.kind !== "parent" && event.parentSessionID === undefined) return;
+  if (seen && !seen.add(event)) return;
+  const previous = runtime.recordedParents.get(event.sessionID);
+  const parent = event.parentSessionID ?? null;
+  if (!previous) {
+    runtime.recordedParents.set(event.sessionID, { timestamp: event.timestamp, replay: parent, canonical: parent, sourceSequence: event.sourceSequence });
+    return;
+  }
+  if (previous.timestamp < event.timestamp) {
+    previous.timestamp = event.timestamp;
+    previous.replay = parent;
+  } else if (previous.timestamp === event.timestamp && previous.replay !== parent) {
+    // Raw receipt order cannot resolve tied timestamps across epochs. Keep
+    // the timestamp but decline to suppress a refresh on ambiguous evidence.
+    previous.replay = undefined;
+  }
+  // TuiReadModel.canonicalParents uses file order, except that a lower
+  // durable sequence loses and an unchanged edge retains its sequence.
+  if (previous.sourceSequence !== undefined && (event.sourceSequence === undefined
+    ? previous.canonical === parent : event.sourceSequence < previous.sourceSequence)) return;
+  previous.canonical = parent;
+  previous.sourceSequence = event.sourceSequence;
+}
+
+function recordActivityFlush(runtime: ActivityRuntime, report: ActivityFlushReport, acceptedKey?: string): void {
+  // A fulfilled enqueue transfers retry ownership to the writer, even when
+  // the disk is unavailable. Only its committed prefix proves parent edges.
+  if (acceptedKey !== undefined) runtime.acceptedAssignments.add(acceptedKey);
+  runtime.activityPending = report.pendingCount > 0;
+  for (const event of report.committed) noteRecordedParent(runtime, event);
+}
+
 // Startup and recovery already hold the exclusive lease for this ledger.
 async function initializeActivityRuntime(runtime: ActivityRuntime, closedSources?: ClosedSources): Promise<void> {
   const existing = await runtime.ledger.read({ dedupe: false });
   const maxSeqByInstance = new Map<string, number>();
   const recoveryEventIDs = new Set<string>();
   const finished = new Set<string>();
+  const parentFacts = new ActivityFactSet();
   for (const event of existing) {
+    noteRecordedParent(runtime, event, parentFacts);
     // The new writer has a fresh instance ID: its local fact keys can never
     // match old ones. Index host identities instead. A synthetic gap/recovery
     // stop has no source ID and does not prove that execution finished.
     if (closedSources && event.kind === "lifecycle" && event.executionID && event.sourceEventID && !isActiveState(event.state)) {
-      finished.add(JSON.stringify([event.sessionID, event.instanceID, event.executionID]));
+      finished.add(recoveryStreamKey(event));
     }
     if (event.seq !== undefined) {
       maxSeqByInstance.set(
@@ -881,35 +943,53 @@ async function initializeActivityRuntime(runtime: ActivityRuntime, closedSources
       recoveryEventIDs.add(event.eventID);
     }
   }
+  parentFacts.clear();
   if (closedSources && finished.size) for (const event of existing) {
     if (event.sourceEventID && event.executionID && (event.kind === "work" || event.kind === "lifecycle")
-      && finished.has(JSON.stringify([event.sessionID, event.instanceID, event.executionID]))) {
+      && finished.has(recoveryStreamKey(event))) {
       const terminal = event.kind === "lifecycle" && !isActiveState(event.state);
-      closedSources.set(JSON.stringify([event.sessionID, event.sourceEventID]), terminal ? "terminal" : "activity");
+      let sources = closedSources.get(event.sessionID);
+      if (!sources) closedSources.set(event.sessionID, sources = new Map());
+      sources.set(event.sourceEventID, terminal ? "terminal" : "activity");
     }
   }
   runtime.nextSeq = (maxSeqByInstance.get(runtime.instanceID) ?? 0) + 1;
 
-  const replay = replayActivity(existing);
-  // Use the globally eligible facts (including inherited scope exclusions), but
-  // never let a sibling execution's observations or stops bound an open tail.
+  // Only after indexing raw delivery order may eligibility reorder the ledger.
+  const events = filterNormalizedActivityEvents(existing);
+  const candidates = new Map<string, "active" | "bounded">();
+  for (const event of events) {
+    if (event.kind !== "lifecycle" || event.instanceID === runtime.instanceID) continue;
+    const key = recoveryStreamKey(event);
+    // A named terminal (including a recovery stop at its own cutoff) is
+    // final unless a cutoff can exclude it. A later cutoff adds the key
+    // back; an earlier one leaves the entire decision to the timeline.
+    if (candidates.get(key) === "bounded") continue;
+    if (event.executionID && isTerminalState(event.state)
+      && event.timestamp <= (event.instanceEndedAt ?? Infinity) && event.timestamp <= (event.lastObservedAt ?? Infinity)) {
+      candidates.delete(key);
+    } else if (event.instanceEndedAt !== undefined || event.lastObservedAt !== undefined) candidates.set(key, "bounded");
+    else if (isActiveState(event.state)) candidates.set(key, "active");
+  }
+  if (!candidates.size) return;
+
+  // Keep first-fact order (even when work precedes busy) for recovery seqs.
   const streams = new Map<string, { lifecycle: LifecycleActivityEvent[]; lastWork?: number }>();
-  for (const event of replay.events) {
-    if (event.instanceID === runtime.instanceID || !replay.timelines.get(event.sessionID)?.open) continue;
+  for (const event of events) {
     if (event.kind !== "lifecycle" && event.kind !== "work") continue;
-    const key = JSON.stringify([event.sessionID, event.instanceID, event.executionID ?? null]);
+    const key = recoveryStreamKey(event);
+    if (!candidates.has(key)) continue;
     let stream = streams.get(key);
     if (!stream) streams.set(key, stream = { lifecycle: [] });
     if (event.kind === "lifecycle") stream.lifecycle.push(event);
-    else stream.lastWork = event.timestamp; // replay.events is ordered by timestamp
+    else stream.lastWork = event.timestamp;
   }
 
   const recovery: LifecycleActivityEvent[] = [];
   for (const { lifecycle, lastWork } of streams.values()) {
-    if (!lifecycle.length) continue;
     const { sessionID, instanceID, executionID } = lifecycle[0];
-    const stream = replayActivity(lifecycle).timelines.get(sessionID)?.instances[0];
-    if (!stream?.open || stream.boundary === undefined) continue;
+    const stream = recoveryTimeline(lifecycle);
+    if (!stream.open || stream.boundary === undefined) continue;
     // Work proves progress beyond the lifecycle fallback, not beyond a cutoff.
     const explicit = lifecycle.some((event) => event.instanceEndedAt !== undefined || event.lastObservedAt !== undefined);
     const timestamp = explicit || lastWork === undefined ? stream.boundary : Math.max(stream.boundary, lastWork);
@@ -938,8 +1018,7 @@ async function initializeActivityRuntime(runtime: ActivityRuntime, closedSources
 
   if (recovery.length === 0) return;
   try {
-    const appended = (await runtime.writer.enqueue(recovery)).committed;
-    for (const event of appended) runtime.writtenFacts.add(activityFactKey(event));
+    recordActivityFlush(runtime, await runtime.writer.enqueue(recovery));
   } catch (error) {
     warn("activity recovery write failed", error);
   }
@@ -978,23 +1057,7 @@ async function captureActivityForEvent(
     properties,
     event,
   );
-  await safeAppendLifecycle(runtime, lifecycleEvent.event);
-}
-
-function activityFactKey(event: ActivityEvent): string {
-  return JSON.stringify([
-    event.kind,
-    event.eventID,
-    event.sessionID,
-    event.kind === "lifecycle" ? event.state : null,
-    event.parentSessionID ?? null,
-    event.timestamp,
-    event.observedAt,
-    event.instanceID,
-    event.seq ?? null,
-    event.instanceEndedAt ?? null,
-    event.lastObservedAt ?? null,
-  ]);
+  if (lifecycleEvent) await safeAppendLifecycle(runtime, lifecycleEvent.event, lifecycleEvent.assignmentKey);
 }
 
 function recoveryEventID(active: LifecycleActivityEvent, timestamp: number): string {
@@ -1043,7 +1106,7 @@ function prepareLifecycleActivityEvent(
   parentSessionID: string | undefined,
   properties: AnyRecord,
   event: AnyRecord,
-): PreparedActivityEvent<LifecycleActivityEvent> {
+): PreparedActivityEvent<LifecycleActivityEvent> | undefined {
   const boundary = activityBoundaries(properties, event);
   const observedAt = activityObservedAt(properties, event, timestamp);
   const sourceID = sourceEventID(type, properties, event);
@@ -1060,8 +1123,7 @@ function prepareLifecycleActivityEvent(
     boundary.instanceEndedAt ?? null,
     boundary.lastObservedAt ?? null,
   ]);
-  const existing = runtime.assignments.get(assignmentKey);
-  if (existing?.kind === "lifecycle") return { event: existing, assignmentKey };
+  if (runtime.acceptedAssignments.has(assignmentKey)) return;
 
   const base = {
     version: ACTIVITY_VERSION,
@@ -1089,7 +1151,6 @@ function prepareLifecycleActivityEvent(
   if (!normalized || normalized.kind !== "lifecycle") {
     throw new TypeError("Unable to normalize lifecycle activity event");
   }
-  runtime.assignments.set(assignmentKey, normalized);
   return { event: normalized, assignmentKey };
 }
 
@@ -1101,7 +1162,7 @@ function prepareParentActivityEvent(
   timestamp: number,
   properties: AnyRecord,
   event: AnyRecord,
-): PreparedActivityEvent<ActivityEvent & { kind: "parent" }> {
+): PreparedActivityEvent<ActivityEvent & { kind: "parent" }> | undefined {
   const boundary = activityBoundaries(properties, event);
   const observedAt = activityObservedAt(properties, event, timestamp);
   const sourceID = sourceEventID(type, properties, event);
@@ -1117,8 +1178,7 @@ function prepareParentActivityEvent(
     boundary.instanceEndedAt ?? null,
     boundary.lastObservedAt ?? null,
   ]);
-  const existing = runtime.assignments.get(assignmentKey);
-  if (existing?.kind === "parent") return { event: existing as ActivityEvent & { kind: "parent" }, assignmentKey };
+  if (runtime.acceptedAssignments.has(assignmentKey)) return;
 
   const base = {
     version: ACTIVITY_VERSION,
@@ -1144,19 +1204,17 @@ function prepareParentActivityEvent(
   if (!normalized || normalized.kind !== "parent") {
     throw new TypeError("Unable to normalize parent activity event");
   }
-  runtime.assignments.set(assignmentKey, normalized);
   return { event: normalized, assignmentKey };
 }
 
 async function safeAppendLifecycle(
   runtime: ActivityRuntime,
   event: LifecycleActivityEvent,
+  assignmentKey?: string,
 ): Promise<void> {
-  const factKey = activityFactKey(event);
-  if (runtime.writtenFacts.has(factKey)) return;
   try {
     const report = await runtime.writer.enqueue([event]);
-    for (const appended of report.committed) runtime.writtenFacts.add(activityFactKey(appended));
+    recordActivityFlush(runtime, report, assignmentKey);
     const last = runtime.observations.get(event.sessionID);
     if (!last || (event.timestamp >= last.timestamp && ((event as AnyRecord).sourceSequence === undefined
       || (last as AnyRecord).sourceSequence === undefined || (event as AnyRecord).sourceSequence >= (last as AnyRecord).sourceSequence))) {
@@ -1173,13 +1231,11 @@ async function safeAppendLifecycle(
 
 async function safeAppendParent(
   runtime: ActivityRuntime,
-  event: ActivityEvent & { kind: "parent" },
+  { event, assignmentKey }: PreparedActivityEvent<ActivityEvent & { kind: "parent" }>,
 ): Promise<void> {
-  const factKey = activityFactKey(event);
-  if (runtime.writtenFacts.has(factKey)) return;
   try {
     const report = await runtime.writer.enqueue([event]);
-    for (const appended of report.committed) runtime.writtenFacts.add(activityFactKey(appended));
+    recordActivityFlush(runtime, report, assignmentKey);
     if (report.degraded) warn("activity persistence degraded", { pendingCount: report.pendingCount });
   } catch (error) {
     warn("activity parent write failed", error);
@@ -1206,7 +1262,7 @@ async function safeRecordParentFact(
       properties,
       event,
     );
-    await safeAppendParent(runtime, parentEvent.event);
+    if (parentEvent) await safeAppendParent(runtime, parentEvent);
   } catch (error) {
     warn("parent fact handling failed", error);
   }
@@ -1262,7 +1318,10 @@ async function isolateObservation(runtime: ActivityRuntime, active: Map<string, 
     runtime.observations.delete(id);
     runtime.sessionEpochs.set(id, randomUUID());
   }
-  if (!sessionID) { runtime.instanceID = randomUUID(); runtime.nextSeq = 1; runtime.sessionEpochs.clear(); }
+  if (!sessionID) {
+    runtime.instanceID = randomUUID(); runtime.nextSeq = 1;
+    runtime.sessionEpochs.clear(); runtime.acceptedAssignments.clear();
+  }
   const responses = responseRuntime(active);
   const metadata = runtimeContentMetadata(active);
   if (sessionID) {
@@ -1585,14 +1644,13 @@ async function handleEvent(
       if (fact.kind === "execution-scope" && activity.invalidExecutions.has(fact.executionID)) return;
       const instanceID = activity.sessionEpochs.get(fact.sessionID) ?? activity.instanceID;
       const assignmentKey = stableSerialize([instanceID, fact]);
-      const normalized = activity.assignments.get(assignmentKey) ?? normalizeActivityEvent({ ...fact, version: ACTIVITY_VERSION,
+      if (activity.acceptedAssignments.has(assignmentKey)) return;
+      const normalized = normalizeActivityEvent({ ...fact, version: ACTIVITY_VERSION,
         instanceID, seq: activity.nextSeq++, observedAt: fact.timestamp });
       if (!normalized) return;
-      activity.assignments.set(assignmentKey, normalized);
-      if (activity.writtenFacts.has(activityFactKey(normalized))) return;
       try {
         const report = await activity.writer.enqueue([normalized]);
-        for (const committed of report.committed) activity.writtenFacts.add(activityFactKey(committed));
+        recordActivityFlush(activity, report, assignmentKey);
         const last = activity.observations.get(fact.sessionID);
         if (last?.kind === "lifecycle" && isActiveState(last.state) && last.executionID === normalized.executionID && normalized.timestamp > last.timestamp) {
           activity.observations.set(fact.sessionID, { ...last, timestamp: normalized.timestamp });
@@ -2571,7 +2629,7 @@ async function openV2Recorder(ctx: RecordingContext) {
   };
   const apply = async (event: AnyRecord, session?: AnyRecord) => {
     const sessionID = event.data?.sessionID;
-    const priorSource = closedSources.size && closedSources.get(JSON.stringify([sessionID, event.id]));
+    const priorSource = closedSources.get(sessionID)?.get(event.id);
     if (priorSource) {
       // Keep already closed steps out of the live adapter entirely. Even a
       // discarded busy output would leave it owning the next moved step.
