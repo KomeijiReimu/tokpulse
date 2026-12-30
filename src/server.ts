@@ -33,7 +33,7 @@ import { createTotalsStorage, isCorruptTotalsError, type TotalsStorage, type Ses
 import { normalizeAgentName } from "./agent-names.js";
 import { configuredHistoryPath, migrateDefaultLedgers, removeLegacyWriterLocks } from "./storage-paths.js";
 import { createScopeRegistry, coerceScopeEvidence, mergeScopeEvidence, type ScopeRegistry, type CompactScopeEvidence } from "./scope.js";
-import { createV2EventAdapter, isContentOnlyEvent, readV2Idle, type V2ServerContext } from "./v2-server.js";
+import { createV2EventAdapter, isContentOnlyEvent, isV2ForkRoot, readV2Idle, type V2ServerContext } from "./v2-server.js";
 import { attachRecorder, warn, type RecordingContext } from "./v2-lifecycle.js";
 import { prepareLedgerPaths, acquireWriterLease, recoverHistoryFile, createReliableActivityWriter, createUsageCommitter,
   type ActivityFlushReport, type ReliableActivityWriter, type UsageCommitter } from "./persistence.js";
@@ -126,7 +126,8 @@ function createQueryBudget(shutdown: AbortSignal) {
 function compactSessionMetadata(session: AnyRecord): AnyRecord {
   const metadata = asRecord(session.metadata);
   return { id: session.id,
-    ...(Object.prototype.hasOwnProperty.call(session, "parentID") || Object.prototype.hasOwnProperty.call(session, "parentSessionID")
+    ...(isV2ForkRoot(session) ? { parentID: null }
+      : Object.prototype.hasOwnProperty.call(session, "parentID") || Object.prototype.hasOwnProperty.call(session, "parentSessionID")
       ? { parentID: session.parentID !== undefined ? session.parentID : session.parentSessionID } : {}),
     agent: session.agent, title: session.title, location: { directory: session.location?.directory },
     metadata: { magic_context: metadata?.magic_context, role: metadata?.role },
@@ -173,7 +174,7 @@ interface SourceRuntime {
   tools: Map<string, { sessionID: string; executionID?: string; pending: boolean }>;
   reconciled: Set<string>;
   enqueue: (job: () => Promise<void>) => Promise<void>;
-  requestMetadata: (sessionID: string, prioritize?: boolean, ancestry?: boolean) => "scheduled" | "skipped" | "deferred";
+  requestMetadata: (sessionID: string, reason?: "live" | "ancestor" | "bootstrap" | "edge") => "scheduled" | "skipped" | "deferred";
   retryPersistence: (sessionID: string) => Promise<void>;
 }
 const sourcesByRuntime = new WeakMap<Map<string, ActiveState>, SourceRuntime>();
@@ -572,7 +573,7 @@ export const server: Plugin = openLedgers;
 
 type ClosedSources = Map<string, Map<string, "activity" | "terminal">>;
 
-async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, closedSources?: ClosedSources) {
+async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, v2ClosedSources?: ClosedSources) {
   const shutdown = new AbortController();
   const shutdownSignal = shutdown.signal;
   const options = resolveOptions(pluginOptions ?? (input as AnyRecord).options ?? (input as AnyRecord).config);
@@ -606,7 +607,7 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
   });
   pendingUsageByStorage.set(storage, recovery.pendingCount);
   if (recovery.pendingCount) warn(`usage recovery incomplete; ${recovery.pendingCount} records pending retry`, recovery.error);
-  let eventQueue: Promise<void> = initializeActivityRuntime(activity, closedSources);
+  let eventQueue: Promise<void> = initializeActivityRuntime(activity, v2ClosedSources);
   await eventQueue;
   await removeLegacyWriterLocks(baseDirectory, paths);
   const active = new Map<string, ActiveState>();
@@ -654,10 +655,15 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
       eventQueue = next;
       return next;
     },
-    requestMetadata: (sessionID, prioritize = true, ancestry = false) => {
+    requestMetadata: (sessionID, reason = "live") => {
       const sessionClient = (input as AnyRecord).client?.session;
       const get = sessionClient?.get;
-      if (shutdownSignal?.aborted || typeof get !== "function" || source.scopes.isExcluded(sessionID) || source.outstanding.has(sessionID)) {
+      // A legacy fork edge can itself be the only reason a session inherits
+      // MC exclusion. Recheck that edge at startup, never a direct MC identity.
+      const excluded = source.scopes.isExcluded(sessionID);
+      const repairOnly = reason === "edge" || (v2ClosedSources && reason === "bootstrap" && excluded);
+      if (shutdownSignal?.aborted || typeof get !== "function" || source.outstanding.has(sessionID)
+        || (excluded && (!repairOnly || source.scopes.getPersistentEvidence(sessionID)?.sourceScope === "magic-session"))) {
         source.queryStats.skipped++; return "skipped";
       }
       const now = performance.now();
@@ -677,7 +683,7 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
           // get(parameters, options) takes sessionID; raw fields remain intact.
           const v2 = get.length >= 2;
           const response = await withTimeout(Promise.resolve().then(() => v2
-            ? get.call(sessionClient, { sessionID, ...(ancestry ? { classificationOnly: true } : {}) }, { signal: AbortSignal.any([shutdownSignal, controller.signal]) })
+            ? get.call(sessionClient, { sessionID, ...(reason === "ancestor" ? { classificationOnly: true } : {}) }, { signal: AbortSignal.any([shutdownSignal, controller.signal]) })
             : get.call(sessionClient, { path: { id: sessionID }, signal: AbortSignal.any([shutdownSignal, controller.signal]) })), PARENT_LOOKUP_TIMEOUT_MS);
           const arrivedAt = Date.now();
           if (shutdownSignal?.aborted || !response || response.error) return;
@@ -688,6 +694,9 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
           const sessionAgent = normalizeAgentName(session.agent);
           await source.enqueue(async () => {
             if ((source.metadataGeneration.get(sessionID) ?? 0) !== generation) return;
+            // Extra startup work is only for retracting stale edges, not for
+            // crawling ancestors or publishing agents of inactive children.
+            if (repairOnly && session.parentID !== null) return;
             const proof = source.scopes.observeSessionMetadata(sessionID, session);
             const recorded = activity.recordedParents.get(sessionID);
             // A failed runs append can leave totals ahead of this file. An
@@ -703,7 +712,7 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
               if (activity.activityPending || !confirmed) {
                 await safeRecordParentFact(activity, "session.metadata.resolved", sessionID, parent, arrivedAt, {}, {});
               }
-              if (parent) source.requestMetadata(parent, true, true);
+              if (parent) source.requestMetadata(parent, "ancestor");
               // Late ancestry is a separate canonical fact in sessionScopes
               // and runs. Do not forge a newer completion to rewrite history.
             }
@@ -716,7 +725,7 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
           if (validResponse) source.queryStats.validResponses++;
           else source.queryStats.unknownResponses++;
         }
-      }, prioritize);
+      }, reason === "live" || reason === "ancestor");
       if (!queued) {
         source.outstanding.delete(sessionID); source.queried.delete(sessionID);
         source.queryStats.rejected++; return "deferred";
@@ -732,7 +741,17 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
   // Keep only compact IDs behind a cursor and admit a small look-ahead when
   // workers free slots. Submitting the whole list used to silently drop every
   // identity beyond 4 active + 2048 queued, including fresh foreground work.
-  const bootstrapIDs = Object.keys(persisted?.sessions ?? {});
+  const sessions = persisted?.sessions ?? {};
+  const bootstrapIDs = Object.keys(sessions);
+  const usageCount = bootstrapIDs.length;
+  if (v2ClosedSources) {
+    // A fork may have only an edge (no completed response), or only a
+    // committed runs witness. Reuse the in-memory indexes and bounded cursor.
+    for (const id of parentSessionCache.keys()) if (!Object.hasOwn(sessions, id)) bootstrapIDs.push(id);
+    for (const [id, edge] of activity.recordedParents) {
+      if ((edge.canonical || edge.replay) && !parentSessionCache.has(id) && !Object.hasOwn(sessions, id)) bootstrapIDs.push(id);
+    }
+  }
   source.queryStats.bootstrapTotal = bootstrapIDs.length;
   let bootstrapIndex = 0;
   let refilling = false;
@@ -742,7 +761,7 @@ async function openLedgers(input: PluginInput, pluginOptions?: PluginOptions, cl
     refilling = true;
     try {
       while (!source.metadataPaused && bootstrapIndex < bootstrapIDs.length && source.jobs.length < QUERY_CONCURRENCY) {
-        const result = source.requestMetadata(bootstrapIDs[bootstrapIndex]!, false);
+        const result = source.requestMetadata(bootstrapIDs[bootstrapIndex]!, bootstrapIndex >= usageCount ? "edge" : "bootstrap");
         if (result === "deferred") break; // leave this obligation at the cursor
         bootstrapIndex++;
         source.queryStats.bootstrapVisited++;
@@ -1747,17 +1766,21 @@ async function handleEvent(
         }
       }
       scopeChanged = source.scopes.revision !== before;
+      // A previous writer may have published only the runs edge. A verified
+      // fork event still retracts it even if totals already show a root.
+      const forkEdge = type === "session.updated" && isV2ForkRoot(info) && activity.recordedParents.get(sessionID);
+      if ((forkEdge && (forkEdge.canonical || forkEdge.replay)) || (scopeChanged && parentSessionCache.has(sessionID)
+        && source.scopes.getPersistentEvidence(sessionID)?.parentSessionID === null)) {
+        parentSessionCache.delete(sessionID);
+        await safeRecordParentFact(activity, type, sessionID, null, explicitEventTimestamp(event, properties) ?? receivedAt, properties, event);
+      }
       if (scopeChanged) {
-        if (parentSessionCache.has(sessionID) && source.scopes.getPersistentEvidence(sessionID)?.parentSessionID === null) {
-          parentSessionCache.delete(sessionID);
-          await safeRecordParentFact(activity, type, sessionID, null, explicitEventTimestamp(event, properties) ?? receivedAt, properties, event);
-        }
         source.metadataGeneration.set(sessionID, (source.metadataGeneration.get(sessionID) ?? 0) + 1);
         source.scopeDirty.add(sessionID);
       }
       discardExcludedPersistence(source);
       source.requestMetadata(sessionID);
-      if (parent) source.requestMetadata(parent, true, true);
+      if (parent) source.requestMetadata(parent, "ancestor");
     }
     const messageID = readMessageID(properties, info ?? {});
     const excluded = sessionID && (!eligibleSession(source, sessionID)
@@ -2696,8 +2719,11 @@ async function openV2Recorder(ctx: RecordingContext) {
       // Reuse the verified session entity in the normal scope/ancestry guards
       // before applying its queued lifecycle; known MC proof is not discarded
       // merely because this lookup was initially needed for location.
+      // A location lookup can already show a real parent attached after the
+      // buffered fork. Never emit two conflicting edges for the same receipt.
+      const currentParent = event.type === "session.forked" && session?.parentID;
       await hooks.event({ event: session
-        ? { ...adapted, properties: { ...adapted.properties, session } } : adapted });
+        ? { ...adapted, properties: { ...adapted.properties, session, ...(currentParent ? { info: session } : {}) } } : adapted });
     }
   };
   const flush = async (sessionID: string, directory: string, session?: AnyRecord) => {
@@ -2770,10 +2796,10 @@ async function openV2Recorder(ctx: RecordingContext) {
       return;
     }
     if (!event.type.startsWith("session.")) { await apply(event); return; }
-    // Only lifecycle facts need deferred location proof. Never buffer content
+    // Only lifecycle and fork facts need deferred location proof. Never buffer content
     // or make streaming deltas trigger metadata requests or ledger writes.
     if (!sessionID || !["session.execution.started", "session.execution.succeeded", "session.execution.failed",
-      "session.execution.interrupted", "session.retry.scheduled", "session.status", "session.idle"].includes(event.type)) return;
+      "session.execution.interrupted", "session.retry.scheduled", "session.status", "session.idle", "session.forked"].includes(event.type)) return;
     const directory = directories.get(sessionID);
     if (directory !== undefined) {
       if (directory === ctx.location.directory) await apply(event);
@@ -2798,7 +2824,12 @@ async function openV2Recorder(ctx: RecordingContext) {
     // If proof stays unavailable under a flood, discard the unproven prefix
     // rather than dropping just an idle/terminal and bridging an unknown gap.
     if (entry.events.length >= 64) { await sever(sessionID); entry.events.length = 0; }
-    entry.events.push(event);
+    // Fork payloads can carry the entire instruction history. A directory
+    // lookup needs only the immutable control fields consumed by the adapter.
+    entry.events.push(event.type === "session.forked" ? {
+      id: event.id, type: event.type, created: event.created, durable: { seq: event.durable?.seq },
+      data: { sessionID, parentID: data?.parentID },
+    } : event);
     pump();
   });
   return { receive, async close() {

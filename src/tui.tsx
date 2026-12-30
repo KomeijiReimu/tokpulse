@@ -10,6 +10,7 @@ import type { JSX } from "@opentui/solid";
 import type { BindingConfig, BindingValue } from "@opencode-ai/plugin/tui";
 import { Plugin } from "@opencode/plugin/tui";
 import { createV2TuiBridge } from "./tui-v2.js";
+import { isV2ForkRoot } from "./v2-server.js";
 import { createQuotaClient } from "./quota-client.js";
 import type { QuotaProvider, QuotaRow } from "./quota-types.js";
 import { tuiReadModel, disconnectTuiReadModel, parentProofPort, RevisionMap, TuiActivitySelection, activitySemanticIdentity, type ParentProofPort, type DisplayTerm } from "./tui-read-model.js";
@@ -53,7 +54,7 @@ import { type CompletionUpdate, type ContentMetadataCache, type ContentProgress,
 import { applyFirstResponseSignal, createContentProgress, mergeContentProgress, noteStepIdentity, selectSpeedMeasurement, taintContentProgress, thinkingFirstResponseSignal } from "./statistics.js";
 import { type ObservationQuality, type ReceiveClockContext } from "./statistics.js";
 import { completeContentMetadata, retireContentMetadata, disposeContentMetadata } from "./statistics.js";
-import { createScopeRegistry, coerceScopeEvidence, collectSessionScopeEvidence, isMeasurementScopeEligible, isSessionScopeExcluded, mergeScopeEvidence, type CompactScopeEvidence, type ScopeRegistry } from "./scope.js";
+import { createScopeRegistry, coerceScopeEvidence, collectSessionScopeEvidence, isMeasurementScopeEligible, mergeScopeEvidence, type CompactScopeEvidence, type ScopeRegistry } from "./scope.js";
 import {
   DEFAULT_MAX_RECORDS,
   parseHistoryJsonl,
@@ -1935,7 +1936,7 @@ function rewriteRecordParent(
   record: HistoryRecord,
   parentSessionID: string | null | undefined,
 ): HistoryRecord {
-  if (parentSessionID === undefined || record.parentSessionID === parentSessionID) return record;
+  if (parentSessionID === undefined || record.parentSessionID === (parentSessionID ?? undefined)) return record;
   const next: HistoryRecord = { ...record, parentSessionID: parentSessionID ?? undefined };
   const quality = recordQualityByObject.get(record);
   if (quality !== undefined) recordQualityByObject.set(next, quality);
@@ -2293,9 +2294,11 @@ export function cacheSessionParentFromEvent(store: RuntimeStore, input: unknown)
   if (!sessionID) return false;
   const before = store.sourceScopes.revision;
   const model = tuiReadModel(store);
-  store.sourceScopes.observeSessionMetadata(sessionID, eventInfo(properties, event) ?? asRecord(properties.session) ?? properties);
+  const info = eventInfo(properties, event) ?? asRecord(properties.session) ?? properties;
+  store.sourceScopes.observeSessionMetadata(sessionID, info);
   const parentID = sessionParentFromEvent(type, properties, event);
-  const mapped = parentID !== undefined ? model.observeParent(sessionID, { parent: parentID, origin: "live",
+  const mapped = info.id === sessionID && !parentID && isV2ForkRoot(info) ? model.observeFork(sessionID)
+    : parentID !== undefined ? model.observeParent(sessionID, { parent: parentID, origin: "live",
     identity: readString(event.sourceEventID ?? event.id), sourceEpoch: readString((event as ObjectRecord).sourceEpoch ?? (event as ObjectRecord).instanceID),
     sourceSequence: readNumber(event.sourceSequence), entityRevision: readNumber((event as ObjectRecord).entityRevision) }) : false;
   model.syncScopes(sessionID);
@@ -2325,7 +2328,8 @@ function rootSessionIDFor(
       visited.add(id);
       const cached = api.state.session.get(id);
       if (cached) { store.sourceScopes.observeSessionMetadata(id, cached); model.syncScopes(id); }
-      if (cached && Object.hasOwn(cached, "parentID")) model.observeParent(id, { parent: cached.parentID || null, origin: "cache" });
+      if (cached?.id === id && isV2ForkRoot(cached)) model.observeFork(id);
+      else if (cached && Object.hasOwn(cached, "parentID")) model.observeParent(id, { parent: cached.parentID || null, origin: "cache" });
       const parent: string | null | undefined = model.parents.get(id);
       model.ancestryChecked.add(id);
       id = parent ?? undefined;
@@ -3497,6 +3501,7 @@ export async function reloadHistory(
   // same source's cumulative snapshot or its history detail window.
   if (diskRecords === undefined && !totalsLedger) return;
   const model = tuiReadModel(store), prior = snapshots.projection;
+  model.bindProof((api as TuiPluginApi & { [parentProofPort]?: ParentProofPort })[parentProofPort]);
   // Live runtimes and overlays also need LAST/contribution reconciliation;
   // they do not all publish revisions. Only skip a stable disk-only view.
   const diskOnly = !store.optimistic.size && !store.active.size && !store.sessionRuntime.size && !store.taskRuns.size
@@ -3512,6 +3517,7 @@ export async function reloadHistory(
   snapshots.projection = undefined;
   store.diskRecords = (diskRecords ?? store.diskRecords).map((record) => withCanonicalLedgerSpeed(store.totalsLedger, record));
   model.syncScopes();
+  model.historyParents(store.diskRecords);
   store.sourceScopes = createScopeRegistry(collectSessionScopeEvidence(store.diskRecords, model.scopes));
   for (const [id, record] of store.optimistic) {
     store.optimistic.set(id, withCanonicalLedgerSpeed(store.totalsLedger, record));
@@ -4246,7 +4252,9 @@ export function TokenPulseDetails(props: { api: TuiPluginApi; store: RuntimeStor
     // Cached metadata only: do not fetch children or wait on the server.
     for (const id of candidates) {
       try {
-        const parent = props.api.state.session.get(id)?.parentID;
+        const entity = props.api.state.session.get(id);
+        if (entity?.id === id && isV2ForkRoot(entity)) { tuiReadModel(props.store).observeFork(id); continue; }
+        const parent = entity?.parentID;
         if (isParentLink(id, parent)) { parents.set(id, parent); candidates.add(parent); }
       } catch { /* State may still be syncing; keep the known parent map. */ }
     }
@@ -5631,8 +5639,7 @@ export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quot
     }, 30);
   };
 
-  const excludedSource = (id: string): boolean => store.sourceScopes.isExcluded(id)
-    || isSessionScopeExcluded(id, tuiReadModel(store).scopes, store.sessionParents);
+  const excludedSource = (id: string): boolean => !tuiReadModel(store).eligible(id);
   const probeSource = async (epoch: number, metadataChanged = false): Promise<void> => {
     const paths = store.sourceState.paths;
     if (!paths || disposed || epoch !== store.sourceEpoch) return;
@@ -5699,16 +5706,31 @@ export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quot
     const port = (api as SourceApi)[sessionSourcePort];
     if (!port || !selectedSessionID || !store.sourceState.paths) return Promise.resolve();
     discovery = (async () => {
+      const listedChildren = new Set<string>();
       while (!disposed && discoveryDirty) {
         discoveryDirty = false;
         if (!selectedSessionID || !store.sourceState.paths) return;
         const epoch = store.sourceEpoch, serial = selectionSerial;
         let queried = false;
+        const model = tuiReadModel(store);
+        const selected: string = selectedSessionID;
+        const outsideFamily = (id: string) => id !== selected && (excludedSource(id) || model.root(id) !== model.root(selected));
         for (const id of familyIDs()) {
-          if (discovered.has(id) || (id !== selectedSessionID && excludedSource(id))) continue;
+          if (discovered.has(id) || outsideFamily(id)) continue;
           discovered.add(id);
           try {
-            const locations = await port.directories(id);
+            // The 0.4.2 parent edge can be the only record of a fork. Verify
+            // it before following its directory or any of its descendants.
+            if (id !== selected && !listedChildren.has(id)) {
+              const fork = await port.verifyFork(id);
+              if (disposed || epoch !== store.sourceEpoch || serial !== selectionSerial) {
+                if (epoch === store.sourceEpoch) discovered.delete(id);
+                discoveryDirty = !disposed; break;
+              }
+              if (fork && model.observeFork(id)) { repairKnownParents(store); store.bump(); }
+              if (outsideFamily(id)) { discovered.delete(id); continue; }
+            }
+            const locations = await port.directories(id, model.isForkRoot(id));
             if (disposed || epoch !== store.sourceEpoch || serial !== selectionSerial) {
               if (epoch === store.sourceEpoch) discovered.delete(id);
               discoveryDirty = !disposed; break;
@@ -5720,12 +5742,14 @@ export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quot
               if (epoch === store.sourceEpoch) discovered.delete(id);
               discoveryDirty = !disposed; break;
             }
+            if (outsideFamily(id)) { discovered.delete(id); continue; }
             if (store.sourceState.unavailableSessions?.includes(id)) {
               store.sourceState = { ...store.sourceState,
                 unavailableSessions: store.sourceState.unavailableSessions.filter((missing) => missing !== id) };
             }
             for (const directory of locations) if (!directories.has(directory)) { directories.add(directory); added = true; }
             for (const child of children) {
+              listedChildren.add(child.id);
               tuiReadModel(store).observeParent(child.id, { parent: child.parentID, origin: "cache" });
               if (!directories.has(child.directory)) { directories.add(child.directory); added = true; }
               if (!discovered.has(child.id)) discoveryDirty = true;
@@ -5771,6 +5795,8 @@ export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quot
 
   const bindSource = (sessionID: string | undefined, directory: string | undefined): Promise<void> => {
     if (disposed) return Promise.resolve();
+    const fork = sessionID && directory && (api as TuiPluginApi & { [parentProofPort]?: ParentProofPort })[parentProofPort]?.cachedForkRoot?.(sessionID);
+    if (sessionID && fork && tuiReadModel(store).observeFork(sessionID)) { repairKnownParents(store); store.bump(); }
     const paths = directory ? sessionSourcePaths(directory, options) : undefined;
     const key = paths ? JSON.stringify([directory, paths.history, paths.runs, paths.totals]) : "waiting-metadata";
     if (key === sourceKey) {
@@ -5821,6 +5847,7 @@ export const initializeTui = async (api: TuiPluginApi, rawOptions: unknown, quot
       || (!!sessionID && !!store.sourceState.sessionID
         && tuiReadModel(store).root(sessionID) === tuiReadModel(store).root(store.sourceState.sessionID)));
     if (!retain) { clearRuntimeSource(store); directories.clear(); discovered.clear(); }
+    if (!retain && fork && sessionID) tuiReadModel(store).observeFork(sessionID);
     store.historyGeneration = ++reloadGeneration;
     store.activityGeneration = ++activityReloadGeneration;
     historyPath = undefined; runsPath = undefined; totalsPath = undefined;

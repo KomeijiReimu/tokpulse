@@ -11,10 +11,11 @@ import { projectTotalsGenerationBasis, type TotalsLedger, type OpenContribution,
 import { createTotalsRollupIndex, totalsRollupIndexDiagnostics, type TotalsRollupIndex } from "./totals-aggregate.js";
 
 export const parentProofPort = Symbol("token-pulse.parent-proof");
-export type ParentProofOutcome = { status: "success"; parent: string | null } | { status: "error" } | { status: "stale" };
+export type ParentProofOutcome = { status: "success"; parent: string | null; fork?: boolean } | { status: "error" } | { status: "stale" };
 export type ParentProofWake = { kind: "capacity" } | { kind: "healthy"; serial: number };
 export interface ParentProofPort {
   epoch(): number;
+  cachedForkRoot?(id: string): boolean;
   request(id: string, version: number, receive: (outcome: ParentProofOutcome, version: number) => void, options?: { notBefore?: number }): boolean;
   available(receive: (event: ParentProofWake) => void): () => void;
 }
@@ -30,7 +31,7 @@ export class RevisionMap<Key, Value> extends Map<Key, Value> {
 }
 type Witness = { parent: Parent; origin: "canonical" | "live" | "cache"; identity?: string; file?: string;
   sourceEpoch?: string; sourceSequence?: number; entityRevision?: number; proofEpoch?: number; proofBinding?: number; targetVersion?: number };
-type ParentEntry = { canonical?: Witness; live?: Witness; cache?: Witness; fresh?: Witness; version: number; conflict: boolean;
+type ParentEntry = { canonical?: Witness; live?: Witness; cache?: Witness; fresh?: Witness; version: number; conflict: boolean; fork?: true;
   liveConflict?: Witness; revalidate?: boolean; job?: symbol; requestedEpoch?: number; requestedVersion?: number;
   parkedVersion?: number; failedAt?: number; parkedSerial?: number; notBefore?: number; rejectedVersion?: number; rejectedSerial?: number };
 const own = <T>(value: Readonly<Record<string, T>> | undefined, id: string): T | undefined =>
@@ -174,6 +175,7 @@ export class TuiReadModel {
         return;
       }
       this.parked.delete(id); current.parkedVersion = undefined; current.notBefore = undefined;
+      if (outcome.fork) { this.observeFork(id); this.store.bump(); return; }
       current.revalidate = false;
       // Preserve the real control witness, never turn a fresh lookup into live.
       if (current.liveConflict) current.live = current.liveConflict;
@@ -202,10 +204,24 @@ export class TuiReadModel {
       }
     } finally { this.fillingProofs = false; }
   }
+  isForkRoot(id: string): boolean { return this.witnesses.get(id)?.fork === true; }
+  /** A native fork is a creation fact, not a provisional null parent. Old
+   * collectors repeated the fork source as a parent even on later facts. */
+  observeFork(id: string): boolean {
+    if (this.disposed || this.store.disposed || this.isForkRoot(id)) return false;
+    // Replacing the entry also fences any in-flight ownership callback.
+    this.witnesses.set(id, { fork: true, version: (this.witnesses.get(id)?.version ?? 0) + 1, conflict: false });
+    this.conflicts.delete(id); this.parked.delete(id);
+    this.parents.set(id, null);
+    return true;
+  }
   observeParent(id: string, witness: Witness): boolean {
     if (this.disposed || this.store.disposed) return false;
     const entry = this.witnesses.get(id) ?? { version: 0, conflict: false };
+    if (entry.fork) return false;
     const previous = entry[witness.origin];
+    // Inspect only new positive edges, never scan the ledger on a display tick.
+    if (witness.parent && previous?.parent !== witness.parent && this.port?.cachedForkRoot?.(id)) return this.observeFork(id);
     if (witness.origin === "cache" && (entry.canonical || entry.live)) { entry.cache = witness; return false; }
     if (witness.origin === "canonical" && previous) {
       // The host's durable sequence belongs to the SID. Collector-local seq

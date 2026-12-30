@@ -8,6 +8,16 @@ type RecordValue = Record<string, any>;
 const object = (value: unknown): RecordValue | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? value as RecordValue : undefined;
 
+/** Session.Info omits parentID for roots. Only an explicit fork proves that
+ * an omitted parent can retract a source link recorded by earlier versions. */
+export function isV2ForkRoot(value: unknown): boolean {
+  const session = object(value);
+  const source = object(session?.fork)?.sessionID;
+  return typeof session?.id === "string" && !!session.id
+    && typeof source === "string" && !!source && source !== session.id
+    && session.parentID == null && session.parentSessionID == null;
+}
+
 /** Type-only ingress gate: do not touch data/properties, even for ownership. */
 export function isContentOnlyEvent(type: unknown): boolean {
   if (typeof type !== "string") return false;
@@ -157,8 +167,13 @@ export function createV2EventAdapter() {
         return [proof];
       };
       switch (event.type) {
+        case "session.forked": {
+          // On this event alone parentID names the history source, not a
+          // subagent parent. Side threads use the same fork projection.
+          const info = { id: sessionID, parentID: null, fork: { sessionID: data.parentID } };
+          return isV2ForkRoot(info) ? [emit("session.updated", { sessionID, info })] : [];
+        }
         case "session.created":
-        case "session.forked":
         case "session.metadata.updated":
         case "session.agent.selected":
         case "session.renamed":

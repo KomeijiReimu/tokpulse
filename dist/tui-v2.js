@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { createRoot, createSignal, getOwner, onCleanup, runWithOwner } from "solid-js";
-import { createV2EventAdapter, isContentOnlyEvent, isV2ControlEvent } from "./v2-server.js";
+import { createV2EventAdapter, isContentOnlyEvent, isV2ControlEvent, isV2ForkRoot } from "./v2-server.js";
 import { parentProofPort } from "./tui-read-model.js";
 import { sessionSourcePort } from "./tui-source.js";
 /** Unknown ownership may await metadata, never retain tool input/body objects. */
@@ -277,7 +277,8 @@ export function createV2TuiBridge(context, defaults = []) {
             if (entity?.id === sid && entity.location?.directory === sessionDirectory(sid)) {
               finishParent(parentRequest, {
                 status: "success",
-                parent: entity.parentID || null
+                parent: entity.parentID || null,
+                fork: isV2ForkRoot(entity)
               });
             }
           }
@@ -395,9 +396,23 @@ export function createV2TuiBridge(context, defaults = []) {
   const api = {
     [sessionSourcePort]: {
       sync: syncSource,
-      directories: async id => {
+      verifyFork: async id => {
+        // Only a historical descendant absent from its parent's native listing
+        // needs a lookup. A cache miss/failed query is not a root certificate.
+        const epoch = proofEpoch;
+        try {
+          const entity = context.data.session.get(id) ?? (await context.client.session.get({
+            sessionID: id
+          }));
+          return !disposed && epoch === proofEpoch && entity?.id === id && isV2ForkRoot(entity);
+        } catch {
+          return false;
+        }
+      },
+      directories: async (id, forkRoot) => {
         const locations = new Set();
         const current = context.data.session.get(id);
+        const fork = forkRoot || current?.id === id && isV2ForkRoot(current);
         if (current?.id === id) {
           const directory = current.location?.directory;
           if (typeof directory !== "string" || !isAbsolute(directory)) throw new TypeError("Invalid native session directory");
@@ -418,6 +433,9 @@ export function createV2TuiBridge(context, defaults = []) {
             // directory strings, never message bodies or native payloads.
             const row = message;
             if (!row || row.type !== "location-switched") throw new TypeError("Invalid native move history message");
+            // OpenCode's fork projector rewrites copied IDs to msg_<event>_<seq>.
+            // Native moves have no sequence suffix, even in the fork's millisecond.
+            if (fork && typeof row.id === "string" && /^msg_[A-Za-z0-9]+_\d+$/.test(row.id)) continue;
             const directory = row.location?.directory;
             if (typeof directory !== "string" || !isAbsolute(directory)) throw new TypeError("Invalid native move directory");
             locations.add(directory);
@@ -471,6 +489,14 @@ export function createV2TuiBridge(context, defaults = []) {
     },
     [parentProofPort]: {
       epoch: () => proofEpoch,
+      cachedForkRoot: id => {
+        try {
+          const entity = context.data.session.get(id);
+          return entity?.id === id && isV2ForkRoot(entity);
+        } catch {
+          return false;
+        }
+      },
       request: (id, version, receive, options) => {
         if (disposed || sourceBound && !sourceDirectory) return false;
         const previous = parentRequests.get(id);

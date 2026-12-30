@@ -76,7 +76,8 @@ function host(directory: string, initial = "root") {
   let send!: (event: { details: any }) => void;
   let stopEffects = () => {};
   let sync = async (_id: string) => {};
-  const sessions = new Map<string, { id: string; parentID?: string; location: { directory: string; worktree?: string } }>();
+  const sessions = new Map<string, { id: string; parentID?: string; fork?: { sessionID: string }; location: { directory: string; worktree?: string } }>();
+  let get = async (input: { sessionID: string }) => sessions.get(input.sessionID);
   let messages = async (_input: any): Promise<any> => ({ data: [], cursor: {} });
   let children = async (input: any): Promise<any> => ({ data: [...sessions.values()].filter((session) => session.parentID === input.parentID), cursor: {} });
   const slots: SlotClaim[] = [];
@@ -88,7 +89,7 @@ function host(directory: string, initial = "root") {
   });
   const context = {
     options: {}, location: { directory }, theme: {}, renderer: { width: 100, height: 40 },
-    client: { message: { list: (input: any) => messages(input) }, session: { list: (input: any) => children(input) } },
+    client: { message: { list: (input: any) => messages(input) }, session: { get: (input: any) => get(input), list: (input: any) => children(input) } },
     data: { location: { default: () => ({ directory }) }, listen: (receive: typeof send) => { send = receive; return () => {}; },
       session: { get: (id: string) => { state.revision(); return sessions.get(id); }, sync: (id: string) => sync(id) } },
     keymap: { mode: { current: () => "base", push: () => () => {} }, layer: () => {} },
@@ -101,6 +102,7 @@ function host(directory: string, initial = "root") {
     setSession(id: string, root: string) { sessions.set(id, { id, location: { directory: root, worktree: "/wrong-worktree" } }); state.changed(); },
     setRoute(id: string) { state.setRoute({ type: "session", sessionID: id }); },
     setSync(fn: typeof sync) { sync = fn; },
+    setGet(fn: typeof get) { get = fn; },
     setMessages(fn: typeof messages) { messages = fn; },
     setChildren(fn: typeof children) { children = fn; },
     send(type: string, data: Record<string, unknown>, root?: string, created = Date.now()) {
@@ -302,6 +304,67 @@ test("native paged move history keeps A -> B -> A and reopened usage/time contin
   } finally { await reopened.dispose(); }
   assert.deepEqual(await Promise.all(files.map(async (path) => [await fs.readFile(path, "utf8"), (await fs.stat(path)).mtimeMs])), before,
     "browsing and disposal only read every historical source");
+});
+
+test("reopening a source detaches a cached or unlisted fork from all three old ledgers, not true children", async (t) => {
+  const base = await fixture(t), A = join(base, "A"), B = join(base, "B");
+  const { paths } = await moveLedger(A, 11, "root", 100);
+  const totals = createTotalsStorage(paths.totals);
+  for (const [id, parent, value] of [["fork", "root", 22], ["leaf", "fork", 33], ["child", "root", 44], ["other", "unrelated", 55]] as const) {
+    const item = await moveLedger(join(base, id), value, id, value * 100, parent);
+    await fs.appendFile(paths.history, await fs.readFile(item.paths.history));
+    await fs.appendFile(paths.runs, await fs.readFile(item.paths.runs));
+    await totals.apply(item.record);
+    await totals.setSessionScope(id, { version: 1, sourceScope: "pending", reasons: ["parent-link"], parentSessionID: parent });
+  }
+  const before = await Promise.all(Object.values(paths).map((path) => fs.readFile(path, "utf8")));
+  const fork = { id: "fork", fork: { sessionID: "root" }, location: { directory: B } };
+  for (const cached of [true, false]) {
+    const f = host(A); f.setSession("root", A);
+    if (cached) f.sessions.set("fork", fork);
+    f.sessions.set("child", { id: "child", parentID: "root", fork: { sessionID: "other" }, location: { directory: A } });
+    const lookups: string[] = [], moves: string[] = [];
+    f.setGet(async ({ sessionID }) => { lookups.push(sessionID); return sessionID === "fork" ? fork : undefined; });
+    f.setMessages(async ({ sessionID }) => { moves.push(sessionID); return { data: [], cursor: {} }; });
+    try {
+      const h = (await initializeTui(f.bridge.api, {}))!, store = h.store;
+      assert.equal(store.sessionParents.get("fork"), null);
+      assert.equal(store.sessionParents.get("child"), "root");
+      assert.equal(store.lastCompletedBySession.get("fork")?.record.parentSessionID, undefined);
+      assert.equal(store.records.find((record) => record.sessionID === "fork")?.parentSessionID, undefined);
+      assert.equal(buildSessionDetailsTree(store, "root").including.tokens.input, 55);
+      assert.equal(buildSessionDetailsTree(store, "fork").including.tokens.input, 55);
+      assert.deepEqual(buildSessionDetailsTree(store, "root").nodes.map((node) => node.sessionID), ["root", "child"]);
+      assert.equal(tuiActivityTimes(store, "root").includingMilliseconds, 55);
+      assert.equal(tuiActivityTimes(store, "fork").includingMilliseconds, 55);
+      assert.deepEqual(lookups, cached ? [] : ["fork"]);
+      assert.deepEqual(moves.sort(), ["child", "root"]);
+      assert.equal(store.sourceState.status, "ready");
+    } finally { await f.dispose(); }
+  }
+  assert.deepEqual(await Promise.all(Object.values(paths).map((path) => fs.readFile(path, "utf8"))), before);
+});
+
+test("fork move discovery ignores copied move IDs but keeps a real same-millisecond move and its previous directory", async (t) => {
+  const base = await fixture(t), A = join(base, "A"), B = join(base, "B"), inherited = join(base, "inherited");
+  await moveLedger(A, 11, "fork", 100, "root");
+  await moveLedger(B, 22, "fork", 200, "root");
+  await moveLedger(inherited, 99, "fork", 300, "root");
+  for (const isFork of [true, false]) {
+    const f = host(B, "fork");
+    f.sessions.set("fork", { id: "fork", ...(isFork ? { fork: { sessionID: "root" } } : {}), location: { directory: B } });
+    f.setMessages(async () => ({ data: [
+      { type: "location-switched", id: "msg_aBc123_23", time: { created: 99 }, location: { directory: inherited } },
+      { type: "location-switched", id: "msg_dEf456", time: { created: 100 }, location: { directory: B }, previous: { location: { directory: A } } },
+    ], cursor: {} }));
+    try {
+      const h = (await initializeTui(f.bridge.api, {}))!;
+      assert.equal(h.store.sessionParents.get("fork"), isFork ? null : "root");
+      assert.equal(selected(h.store, "fork"), isFork ? 33 : 132);
+      assert.equal(taskWallTimeForSession(h.store, "fork", 1000), isFork ? 33 : 132);
+      assert.equal(h.store.sourceState.status, "ready");
+    } finally { await f.dispose(); }
+  }
 });
 
 test("native descendants discover a child's independent move even without a local root parent ledger", async (t) => {

@@ -301,6 +301,39 @@ test("V2 missing-location metadata sync has four host requests maximum and bound
   } finally { for (const release of releases) release(); await r.dispose(); }
 });
 
+test("session.forked detaches an old parent and its time even while a conflicting lookup is in flight", async () => {
+  const f = host(), r = runtime(f), read = tuiReadModel(r.store);
+  let release!: () => void;
+  const pending = new Promise<void>((done) => { release = done; });
+  Object.assign(f.context.data.session, { sync: async () => pending });
+  const disk = (seq: number) => read.canonicalParents([normalizeActivityEvent({ version: 2, kind: "parent",
+    sessionID: "fork", parentSessionID: "root", instanceID: "old", timestamp: f.base, observedAt: f.base,
+    eventID: `fake-${seq}`, sourceSequence: seq })!], false);
+  try {
+    read.bindProof((r.bridge.api as any)[parentProofPort]);
+    disk(5);
+    f.send("session.metadata.updated", { sessionID: "fork", parentID: "other" } as any);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(r.bridge.retainedState().inFlight, 1);
+    f.send("session.execution.started", { sessionID: "fork" }, 10);
+    f.send("session.step.ended", { sessionID: "fork", assistantMessageID: "msg_fork", tokens, cost: 1, finish: "stop" }, 15);
+    f.send("session.execution.succeeded", { sessionID: "fork" }, 20);
+    assert.equal(taskWallTimeForSession(r.store, "root", f.base + 100), 10);
+    assert.equal(r.totals().including.responseCount, 1);
+    f.send("session.forked", { sessionID: "fork", parentID: "root", boundary: { type: "through", messageID: "msg_source" } }, 0);
+    f.sessions.set("fork", session("fork", { parentID: "root" }));
+    release(); await new Promise<void>((resolve) => setImmediate(resolve));
+    disk(1000);
+    assert.equal(read.diagnostics().parentConflicts, 0);
+    assert.equal(r.store.sessionParents.get("fork"), null);
+    assert.equal(r.store.optimistic.get("msg_fork")?.parentSessionID, undefined);
+    assert.equal(r.totals().including.responseCount, 0);
+    assert.equal(r.totals("fork").including.responseCount, 1);
+    assert.equal(tuiActivityTimes(r.store, "root").includingMilliseconds, 0);
+    assert.equal(taskWallTimeForSession(r.store, "fork", f.base + 100), 10);
+  } finally { release(); await r.dispose(); }
+});
+
 test("sidebar time includes the selected subtree but not a parent or a still-running sibling", async () => {
   const f = host(), r = runtime(f);
   try {

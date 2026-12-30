@@ -9,7 +9,8 @@ export const sessionSourcePort = Symbol("token-pulse.session-source");
 export type SessionSourceMetadata = { id: string; parentID: string; directory: string };
 export interface SessionSourcePort {
   sync(id: string): Promise<void>;
-  directories(id: string): Promise<readonly string[]>;
+  verifyFork(id: string): Promise<boolean>;
+  directories(id: string, forkRoot?: boolean): Promise<readonly string[]>;
   children(id: string): Promise<readonly SessionSourceMetadata[]>;
   onChanged(receive: (id: string) => void): () => void;
   bind(directory: string | undefined, sessionID?: string): void;

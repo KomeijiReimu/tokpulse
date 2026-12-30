@@ -732,6 +732,126 @@ test("V2 locationless execution transitions retain their original times when a s
   }, () => { throw new Error("metadata unavailable: scoped step must independently establish ownership"); });
 });
 
+async function waitForLedger(read: FixtureContext["read"], ready: (state: any) => boolean) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const state = await read();
+    if (ready(state)) return state;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.fail("timed out waiting for deferred ledger evidence");
+}
+
+test("V2 startup uses native fork metadata alone to undo 0.4.2 ancestry without rewriting usage or history", async () => {
+  let upgraded = false;
+  await fixture(async ({ base, send, read, restart, path, calls }) => {
+    // Recreate the old adapter's session.updated projection, including the
+    // cached parent copied to the completion and its runs witness.
+    await send("session.created", { sessionID: "branch", parentID: "source", agent: "build" }, -100);
+    await send("session.execution.started", { sessionID: "branch" }, -90);
+    await send("session.step.started", { sessionID: "branch", assistantMessageID: "m", agent: "build", model, started: base - 80 }, -80);
+    await send("session.step.ended", { sessionID: "branch", assistantMessageID: "m", finish: "stop", tokens, cost: 1 }, -50);
+    await send("session.execution.succeeded", { sessionID: "branch" }, -20);
+    const before = await read();
+    const history = await readFile(path, "utf8");
+    assert.equal(before.records[0].parentSessionID, "source");
+    assert.equal(before.totals.sessionScopes.branch.parentSessionID, "source");
+    assert.equal(replayActivity(before.facts).rootActiveMilliseconds.source, 70);
+
+    upgraded = true;
+    calls.length = 0;
+    await restart();
+    const after = await waitForLedger(read, ({ totals }) => totals.sessionScopes.branch.parentSessionID === null);
+    assert.deepEqual(calls.map(call => call.sessionID), ["branch"]);
+    assert.deepEqual(after.totals.sessions, before.totals.sessions);
+    assert.equal(await readFile(path, "utf8"), history);
+    assert.deepEqual(after.facts.slice(0, -1), before.facts);
+    assert.equal(after.facts.at(-1).kind, "parent");
+    assert.equal(after.facts.at(-1).parentSessionID, undefined);
+    assert.equal(replayActivity(after.facts).rootActiveMilliseconds.branch, 70);
+    assert.equal(replayActivity(after.facts).rootActiveMilliseconds.source, 0);
+  }, (id, directory) => ({ id, location: { directory }, agent: "build",
+    ...(upgraded ? { fork: { sessionID: "source" }, metadata: { sideThread: true } } : {}) }));
+});
+
+test("V2 verifies edge-only forks even under MC, preserving unknown, foreign, and real child ancestry", async () => {
+  let upgraded = false;
+  await fixture(async ({ send, read, restart, calls }) => {
+    await send("session.created", { sessionID: "hidden", agent: "historian" }, -100);
+    for (const sessionID of ["unknown", "foreign", "child", "direct", "branch"]) {
+      await send("session.created", { sessionID, parentID: "hidden", agent: sessionID === "direct" ? "historian" : "build" }, -90);
+    }
+    calls.length = 0;
+    upgraded = true;
+    await restart();
+    const { totals } = await waitForLedger(read, ({ totals }) => totals.sessionScopes.branch.parentSessionID === null);
+    assert.deepEqual(calls.map(call => call.sessionID).sort(), ["branch", "child", "foreign", "unknown"]);
+    for (const id of ["unknown", "foreign", "child", "direct"]) assert.equal(totals.sessionScopes[id].parentSessionID, "hidden");
+    assert.equal(totals.sessionScopes.direct.sourceScope, "magic-session");
+    for (const sessionID of ["branch", "child", "direct"]) await send("session.execution.started", { sessionID }, 0);
+    assert.deepEqual((await read()).facts.filter((fact: any) => fact.kind === "lifecycle").map((fact: any) => fact.sessionID), ["branch"]);
+  }, (id, directory) => ({ id, location: { directory: id === "foreign" ? `${directory}/elsewhere` : directory },
+    ...(upgraded && id !== "unknown" ? { fork: { sessionID: "hidden" } } : { metadata: { sideThread: true } }),
+    ...(id === "child" ? { parentID: "hidden" } : {}) }));
+});
+
+for (const locationless of [false, true]) test(`V2 ${locationless ? "locationless" : "scoped"} session.forked retracts the source edge and permits reparenting`, async () => {
+  await fixture(async ({ send, read, restart, base }) => {
+    await send("session.created", { sessionID: "branch", parentID: "source" }, -100);
+    if (locationless) await restart(); // discard cached directory ownership
+    await send("session.forked", { sessionID: "branch", parentID: "source" }, -50, locationless ? { location: undefined } : {});
+    const { facts } = await waitForLedger(read, ({ totals }) => totals.sessionScopes.branch.parentSessionID === null);
+    assert.equal(facts.at(-1).kind, "parent");
+    assert.equal(facts.at(-1).timestamp, base - 50);
+    assert.equal(replayActivity(facts).parentBySessionID.get("branch"), undefined);
+    await send("session.step.ended", { sessionID: "branch", assistantMessageID: "m", finish: "stop", tokens, cost: 1 }, 0);
+    assert.equal((await read()).records[0].parentSessionID, undefined);
+    await send("session.created", { sessionID: "branch", parentID: "real" }, 10);
+    const after = await read();
+    assert.equal(after.totals.sessionScopes.branch.parentSessionID, "real");
+    assert.equal(replayActivity(after.facts).parentBySessionID.get("branch"), "real");
+  });
+});
+
+test("V2 fork event repairs a runs-only edge when metadata omits ancestry", async () => {
+  await fixture(async ({ directory, cleanup, restart, base, send, read }) => {
+    await cleanup();
+    await new ActivityLedger(join(directory, "runs.jsonl")).append({ kind: "parent", sessionID: "branch", parentSessionID: "source", timestamp: base - 100 });
+    await restart();
+    await send("session.forked", { sessionID: "branch", parentID: "source" }, 0);
+    const { facts } = await read();
+    assert.deepEqual(facts.map((fact: any) => [fact.kind, fact.parentSessionID]), [["parent", "source"], ["parent", undefined]]);
+  });
+});
+
+test("V2 buffered fork keeps a detached control snapshot without consulting instructions", async () => {
+  await fixture(async ({ base, send, raw, restart, read }) => {
+    await send("session.created", { sessionID: "branch", parentID: "source" }, -100);
+    await restart();
+    const event = { id: "fork", type: "session.forked", created: base - 50, durable: { seq: 2 },
+      data: { sessionID: "branch", parentID: "source", get instructions() { throw new Error("not control metadata"); } } };
+    await raw(event);
+    event.data.parentID = "";
+    event.durable.seq = 999;
+    await send("session.execution.started", { sessionID: "branch" }, 0);
+    const { facts, totals } = await read();
+    assert.equal(totals.sessionScopes.branch.parentSessionID, null);
+    assert.equal(facts.find((fact: any) => fact.sourceEventID === "fork")?.sourceSequence, 2);
+  }, () => { throw new Error("no location proof yet"); });
+});
+
+test("V2 location proof for a buffered fork respects a real current parent and rejects foreign ownership", async () => {
+  await fixture(async ({ send, read }) => {
+    for (const sessionID of ["foreign", "child"]) {
+      await send("session.forked", { sessionID, parentID: "source" }, 0, { location: undefined });
+    }
+    const { facts, totals } = await waitForLedger(read, ({ facts }) => facts.some((fact: any) => fact.sessionID === "child"));
+    assert.equal(totals.sessionScopes.child.parentSessionID, "real");
+    assert.equal(totals.sessionScopes.foreign, undefined);
+    assert.deepEqual(facts.map((fact: any) => [fact.sessionID, fact.parentSessionID]), [["child", "real"]]);
+  }, (id, directory) => ({ id, location: { directory: id === "foreign" ? `${directory}/elsewhere` : directory },
+    fork: { sessionID: "source" }, parentID: "real" }));
+});
+
 test("V2 locationless lifecycle can use bounded session.get proof without waiting on the serial event stream", async () => {
   let release!: (value: any) => void;
   const proof = new Promise((resolve) => { release = resolve; });
