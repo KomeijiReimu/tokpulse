@@ -16,6 +16,8 @@ try {
   const time = query.clock === "completed" ? completed : "m.time_created";
   const modelFilter = query.modelIds ? ` AND ${model} IN (${query.modelIds.map(() => "?").join(",")})` : "";
   // A completion can land in the window even if its message was created before it.
+  // Fork copies retain the source timestamp. On a millisecond tie, V2 gives
+  // copies msg_<fork event>_<seq> IDs; a real first step has no seq suffix.
   // Only numeric metering fields cross this process boundary. No prompts, session parts or credentials.
   const rows = db.prepare(`SELECT m.id, m.time_created AS created, ${completed} AS completed,
     json_extract(m.data, '$.model.providerID') AS providerID, ${model} AS modelID,
@@ -24,7 +26,8 @@ try {
     json_extract(m.data, '$.tokens.cache.write') AS cacheWrite
     FROM session_message m JOIN session_v2 s ON s.id = m.session_id
     WHERE m.type = 'assistant' AND ${time} BETWEEN ? AND ?
-      AND (s.fork_session_id IS NULL OR m.time_created >= s.time_created)
+      AND (s.fork_session_id IS NULL OR m.time_created > s.time_created
+        OR (m.time_created = s.time_created AND m.id NOT GLOB ('msg_*_' || m.seq)))
       AND json_extract(m.data, '$.model.providerID') IN (${providers})${modelFilter}
     LIMIT 20001`).all(query.sinceMs, query.untilMs, ...query.providerIds, ...(query.modelIds ?? []));
   if (rows.length > 20000) throw new Error("Local quota window is too large");
